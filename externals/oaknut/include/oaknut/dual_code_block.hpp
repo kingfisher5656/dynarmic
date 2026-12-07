@@ -226,16 +226,34 @@ inline void ReturnLowCodeSlot(void* slot)
 }
 
 // One reservation the calling thread's next code block of exactly this size
-// must use (see ReserveNextDualCodeBlock). slot_size is nonzero for a slot.
+// must use (see ReserveNextDualCodeBlock). slot_size is nonzero for a slot,
+// writable for a spare block: `address` is then mapped and prepared already.
 struct NextBlockReservation {
     void* address;
     std::size_t size;
     std::size_t slot_size;
+    void* writable;
 };
 inline NextBlockReservation& GetNextBlockReservation()
 {
     static thread_local NextBlockReservation reservation;  // zero-initialized
     return reservation;
+}
+
+// Complete code blocks made while a JIT debugger was there to prepare them
+// (see AddSpareDualCodeBlock). Plain zero-initialized data, as above.
+inline constexpr std::size_t kMaxSpareCodeBlocks = 8;
+
+struct SpareCodeBlockPool {
+    os_unfair_lock lock;
+    std::size_t count;
+    NextBlockReservation blocks[kMaxSpareCodeBlocks];
+};
+
+inline SpareCodeBlockPool& GetSpareCodeBlockPool()
+{
+    static SpareCodeBlockPool pool;  // zero-initialized
+    return pool;
 }
 
 /// A slot whose range may no longer be wholly ours (a MAP_FIXED that failed
@@ -269,8 +287,32 @@ inline bool ReserveNextDualCodeBlock(void* address, std::size_t size)
         address = detail::TakeLowCodeSlot(size, slot_size);
     if (address == nullptr)
         return false;
-    detail::GetNextBlockReservation() = {address, size, slot_size};
+    detail::GetNextBlockReservation() = {address, size, slot_size, nullptr};
     return true;
+}
+
+/// Makes the next DualCodeBlock of this size created on this thread take over
+/// a block from AddSpareDualCodeBlock. Returns false, and changes nothing, if
+/// there is none of exactly this size.
+inline bool UseSpareForNextDualCodeBlock(std::size_t size)
+{
+    size = round_page(size);
+    // Still there from an attempt that failed before it made its code block.
+    const detail::NextBlockReservation& next = detail::GetNextBlockReservation();
+    if (next.writable != nullptr)
+        return next.size == size;
+    detail::SpareCodeBlockPool& pool = detail::GetSpareCodeBlockPool();
+    bool found = false;
+    os_unfair_lock_lock(&pool.lock);
+    for (std::size_t i = pool.count; i-- != 0 && !found;) {
+        if (pool.blocks[i].size != size)
+            continue;
+        detail::GetNextBlockReservation() = pool.blocks[i];
+        pool.blocks[i] = pool.blocks[--pool.count];
+        found = true;
+    }
+    os_unfair_lock_unlock(&pool.lock);
+    return found;
 }
 
 /// Sets aside address space for up to `count` later DualCodeBlocks of at most
@@ -311,6 +353,9 @@ public:
         if (m_wmem == nullptr)
             throw std::bad_alloc{};
 #elif defined(__APPLE__)
+        if (TakeSpare())
+            return;
+
         const bool jit26 = detail::UsesJIT26PrepareRegion();
         m_xmem = MapExecutable(size, jit26);
         if (m_xmem == nullptr)
@@ -376,6 +421,8 @@ public:
 #if defined(_WIN32)
         VirtualFree((void*)m_xmem, 0, MEM_RELEASE);
 #elif defined(__APPLE__)
+        if (m_xmem == nullptr)  // became a spare
+            return;
         munmap(m_wmem, m_size);
         ReleaseExecutable();
 #else
@@ -389,6 +436,26 @@ public:
     DualCodeBlock& operator=(const DualCodeBlock&) = delete;
     DualCodeBlock(DualCodeBlock&&) = delete;
     DualCodeBlock& operator=(DualCodeBlock&&) = delete;
+
+#if defined(__APPLE__)
+    /// Puts this block's memory, which nothing may have used yet, aside for
+    /// UseSpareForNextDualCodeBlock. Returns false, and keeps it, if there are
+    /// too many already. Otherwise the block can only be destroyed.
+    bool BecomeSpare()
+    {
+        detail::SpareCodeBlockPool& pool = detail::GetSpareCodeBlockPool();
+        os_unfair_lock_lock(&pool.lock);
+        const bool fits = pool.count < detail::kMaxSpareCodeBlocks;
+        if (fits)
+            pool.blocks[pool.count++] = {m_xmem, m_size, m_slot_size, m_wmem};
+        os_unfair_lock_unlock(&pool.lock);
+        if (fits) {
+            m_xmem = m_wmem = nullptr;
+            m_slot_size = 0;
+        }
+        return fits;
+    }
+#endif
 
     /// Pointer to executable mirror of memory (permissions: R-X)
     std::uint32_t* xptr() const
@@ -461,6 +528,18 @@ protected:
 #if defined(__APPLE__)
     // Nonzero when m_xmem sits in a slot from detail::GetLowCodeSlotPool().
     std::size_t m_slot_size = 0;
+
+    bool TakeSpare()
+    {
+        detail::NextBlockReservation& next = detail::GetNextBlockReservation();
+        if (next.writable == nullptr || next.size != m_size)
+            return false;
+        m_xmem = static_cast<std::uint32_t*>(next.address);
+        m_wmem = static_cast<std::uint32_t*>(next.writable);
+        m_slot_size = next.slot_size;
+        next = {};
+        return true;
+    }
 
     // Maps a fresh R-X region. With a JIT26 debugger it must end below
     // detail::kJIT26AddressLimit: take a reserved slot, else map anywhere and,
@@ -558,5 +637,23 @@ protected:
     }
 #endif
 };
+
+#if defined(__APPLE__)
+/// Maps and prepares a code block now, for a later one of the same size that
+/// may be needed when no JIT debugger is attached any more.
+inline bool AddSpareDualCodeBlock(std::size_t size)
+{
+    try {
+        DualCodeBlock block{round_page(size)};
+        // Out of the debugger's reach it would never run.
+        if (detail::UsesJIT26PrepareRegion() &&
+            !detail::EndsBelowJIT26Limit(block.xptr(), round_page(size)))
+            return false;
+        return block.BecomeSpare();
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+#endif
 
 }  // namespace oaknut
