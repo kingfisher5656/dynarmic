@@ -21,8 +21,12 @@
 
 namespace Dynarmic::IR {
 
+// Most blocks need well under this. Slabs of thousands of instructions are large enough for
+// malloc to map and unmap (and the kernel to zero) fresh pages for every block translated.
+constexpr size_t instructions_per_slab = 256;
+
 Block::Block(const LocationDescriptor& location)
-        : location{location}, end_location{location}, cond{Cond::AL}, instruction_alloc_pool{std::make_unique<Common::Pool>(sizeof(Inst), 4096)} {}
+        : location{location}, end_location{location}, cond{Cond::AL}, instruction_alloc_pool{std::make_unique<Common::Pool>(sizeof(Inst), instructions_per_slab)} {}
 
 Block::~Block() = default;
 

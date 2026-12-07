@@ -49,6 +49,9 @@ public:
     /// entries on the host stack pointing at code that is then overwritten.
     bool ClearCacheRequested() const { return clear_cache_requested; }
 
+    /// Where to ask the current run to end (HaltReason::CacheInvalidation) when a clear is needed.
+    void SetHaltReason(volatile u32* ptr) { halt_reason = ptr; }
+
     void DumpDisassembly() const;
 
 protected:
@@ -68,7 +71,9 @@ protected:
     }
 
     size_t GetRemainingSize();
+    void RequestClearIfNearlyFull();
     bool clear_cache_requested = false;
+    volatile u32* halt_reason = nullptr;
     EmittedBlockInfo Emit(IR::Block ir_block);
     void Link(EmittedBlockInfo& block);
     void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list);

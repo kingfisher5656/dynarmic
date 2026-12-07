@@ -191,7 +191,7 @@ void RegAlloc::PrepareForCall(std::optional<Argument::copyable_reference> arg0, 
 void RegAlloc::DefineAsExisting(IR::Inst* inst, Argument& arg) {
     defined_insts.insert(inst);
 
-    ASSERT(!ValueLocation(inst));
+    AssertNotDefinedYet(inst);
 
     if (arg.value.IsImmediate()) {
         inst->ReplaceUsesWith(arg.value);
@@ -206,7 +206,7 @@ void RegAlloc::DefineAsExisting(IR::Inst* inst, Argument& arg) {
 void RegAlloc::DefineAsRegister(IR::Inst* inst, oaknut::Reg reg) {
     defined_insts.insert(inst);
 
-    ASSERT(!ValueLocation(inst));
+    AssertNotDefinedYet(inst);
     auto& info = reg.is_vector() ? fprs[reg.index()] : gprs[reg.index()];
     ASSERT(info.IsCompletelyEmpty());
     info.values.push_back(inst);
@@ -221,17 +221,25 @@ void RegAlloc::UpdateAllUses() {
         fpr.UpdateUses();
     }
     flags.UpdateUses();
-    for (auto& spill : spills) {
-        spill.UpdateUses();
+    for (size_t i = 0; i < spills_touched; i++) {
+        spills[i].UpdateUses();
     }
 }
 
 void RegAlloc::AssertAllUnlocked() const {
+#ifndef NDEBUG  // runs after every IR instruction
     const auto is_unlocked = [](const auto& i) { return !i.locked && !i.realized; };
     ASSERT(std::all_of(gprs.begin(), gprs.end(), is_unlocked));
     ASSERT(std::all_of(fprs.begin(), fprs.end(), is_unlocked));
     ASSERT(is_unlocked(flags));
     ASSERT(std::all_of(spills.begin(), spills.end(), is_unlocked));
+#endif
+}
+
+void RegAlloc::AssertNotDefinedYet([[maybe_unused]] const IR::Inst* inst) const {
+#ifndef NDEBUG  // scans every location for every value defined
+    ASSERT(!ValueLocation(inst));
+#endif
 }
 
 void RegAlloc::AssertNoMoreUses() const {
@@ -375,7 +383,7 @@ template<HostLoc::Kind kind>
 int RegAlloc::RealizeWriteImpl(const IR::Inst* value) {
     defined_insts.insert(value);
 
-    ASSERT(!ValueLocation(value));
+    AssertNotDefinedYet(value);
 
     if constexpr (kind == HostLoc::Kind::Gpr) {
         const int new_location_index = AllocateRegister(gprs, gpr_order);
@@ -523,9 +531,13 @@ void RegAlloc::SpillFlags() {
     gprs[new_location_index] = std::exchange(flags, {});
 }
 
-int RegAlloc::FindFreeSpill() const {
-    const auto iter = std::find_if(spills.begin(), spills.end(), [](const HostLocInfo& info) { return info.values.empty(); });
-    ASSERT_MSG(iter != spills.end(), "All spill locations are full");
+int RegAlloc::FindFreeSpill() {
+    const auto touched_end = spills.begin() + spills_touched;
+    const auto iter = std::find_if(spills.begin(), touched_end, [](const HostLocInfo& info) { return info.values.empty(); });
+    if (iter == touched_end) {
+        ASSERT_MSG(spills_touched < spills.size(), "All spill locations are full");
+        spills_touched++;
+    }
     return static_cast<int>(iter - spills.begin());
 }
 
@@ -592,7 +604,7 @@ std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const {
     if (contains_value(flags)) {
         return HostLoc{HostLoc::Kind::Flags, 0};
     }
-    if (const auto iter = std::find_if(spills.begin(), spills.end(), contains_value); iter != spills.end()) {
+    if (const auto iter = std::find_if(spills.begin(), spills.begin() + spills_touched, contains_value); iter != spills.begin() + spills_touched) {
         return HostLoc{HostLoc::Kind::Spill, static_cast<int>(iter - spills.begin())};
     }
     return std::nullopt;
@@ -624,7 +636,7 @@ HostLocInfo& RegAlloc::ValueInfo(const IR::Inst* value) {
     if (contains_value(flags)) {
         return flags;
     }
-    if (const auto iter = std::find_if(spills.begin(), spills.end(), contains_value); iter != spills.end()) {
+    if (const auto iter = std::find_if(spills.begin(), spills.begin() + spills_touched, contains_value); iter != spills.begin() + spills_touched) {
         return *iter;
     }
     ASSERT_FALSE("RegAlloc::ValueInfo: Value not found");

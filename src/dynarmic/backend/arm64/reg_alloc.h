@@ -332,7 +332,8 @@ private:
     int AllocateRegister(const std::array<HostLocInfo, 32>& regs, std::span<const int> order) const;
     void SpillGpr(int index);
     void SpillFpr(int index);
-    int FindFreeSpill() const;
+    void AssertNotDefinedYet(const IR::Inst* inst) const;
+    int FindFreeSpill();
 
     void LoadCopyInto(const IR::Value& value, oaknut::XReg reg);
     void LoadCopyInto(const IR::Value& value, oaknut::QReg reg);
@@ -350,6 +351,9 @@ private:
     std::array<HostLocInfo, 32> fprs;
     HostLocInfo flags;
     std::array<HostLocInfo, SpillCount> spills;
+    /// Slots at or above this index have never been used in this block, so the per-instruction
+    /// scans can stop here (most blocks never spill).
+    size_t spills_touched = 0;
 
     mutable u32 evict_cursor = 0;
 

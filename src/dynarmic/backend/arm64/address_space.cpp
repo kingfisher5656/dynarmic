@@ -15,6 +15,7 @@
 #include "dynarmic/backend/arm64/devirtualize.h"
 #include "dynarmic/backend/arm64/emit_arm64.h"
 #include "dynarmic/backend/arm64/stack_layout.h"
+#include "dynarmic/common/atomic.h"
 #include "dynarmic/common/cast_util.h"
 #include "dynarmic/common/fp/fpcr.h"
 #include "dynarmic/common/llvm_disassemble.h"
@@ -120,6 +121,7 @@ size_t AddressSpace::GetRemainingSize() {
 }
 
 extern "C" __attribute__((weak)) void LC32ProfileAddCompile(std::uint64_t ticks);
+extern "C" __attribute__((weak)) void LC32ProfileNoteCodeCache(std::uint64_t used, std::uint64_t size);
 extern "C" __attribute__((weak)) int LC32ProfileActive;
 
 CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
@@ -135,6 +137,9 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
     const EmittedBlockInfo block_info = Emit(std::move(ir_block));
     if (profile) {
         LC32ProfileAddCompile(mach_absolute_time() - start);
+        if (&LC32ProfileNoteCodeCache != nullptr) {
+            LC32ProfileNoteCodeCache(code_cache_size - GetRemainingSize(), code_cache_size);
+        }
     }
     return block_info.entry_point;
 }
@@ -143,12 +148,8 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
     // Emit runs inside the dispatcher, in the middle of a run. Clearing here
     // would leave the run's return stack buffer holding pointers into code
     // that new blocks then overwrite, so the guest would resume in an
-    // unrelated block. Ask for a clear between runs and keep going on the
-    // reserve; clear now only as a last resort.
-    const size_t reserve = std::min<size_t>(code_cache_size / 4, 16 * 1024 * 1024);
-    if (!clear_cache_requested && GetRemainingSize() < reserve) {
-        clear_cache_requested = true;
-    }
+    // unrelated block. RequestClearIfNearlyFull (below) has the cache cleared
+    // between runs instead; this is only a last resort.
     if (GetRemainingSize() < 1024 * 1024) {
         std::fprintf(stderr, "dynarmic: code cache full during a run; clearing now\n");
         ClearCache();
@@ -170,7 +171,23 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
 
     RegisterNewBasicBlock(block, block_info);
 
+    RequestClearIfNearlyFull();
+
     return block_info;
+}
+
+void AddressSpace::RequestClearIfNearlyFull() {
+    const size_t reserve = halt_reason ? size_t{2} * 1024 * 1024
+                                       : std::min<size_t>(code_cache_size / 4, 16 * 1024 * 1024);
+    if (clear_cache_requested || GetRemainingSize() >= reserve) {
+        return;
+    }
+    clear_cache_requested = true;
+    // New blocks are only reached through the dispatcher, which checks this first: the run
+    // ends before another block is emitted, so the reserve only has to hold one block.
+    if (halt_reason) {
+        Atomic::Or(halt_reason, static_cast<u32>(HaltReason::CacheInvalidation));
+    }
 }
 
 void AddressSpace::Link(EmittedBlockInfo& block_info) {

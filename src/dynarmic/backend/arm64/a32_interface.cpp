@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <new>
 
 #include <boost/icl/interval_set.hpp>
 #include <mcl/assert.hpp>
@@ -28,8 +29,10 @@ struct Jit::Impl final {
     Impl(Jit* jit_interface, A32::UserConfig conf)
             : jit_interface(jit_interface)
             , conf(conf)
-            , current_address_space(conf)
-            , core(conf) {}
+            , current_address_space(std::make_unique<A32AddressSpace>(conf))
+            , core(conf) {
+        current_address_space->SetHaltReason(&halt_reason);
+    }
 
     HaltReason Run() {
         ASSERT(!jit_interface->is_executing);
@@ -40,7 +43,7 @@ struct Jit::Impl final {
             jit_interface->is_executing = false;
         };
 
-        HaltReason hr = core.Run(current_address_space, current_state, &halt_reason);
+        HaltReason hr = core.Run(*current_address_space, current_state, &halt_reason);
 
         PerformRequestedCacheInvalidation(hr);
 
@@ -56,7 +59,7 @@ struct Jit::Impl final {
             jit_interface->is_executing = false;
         };
 
-        HaltReason hr = core.Step(current_address_space, current_state, &halt_reason);
+        HaltReason hr = core.Step(*current_address_space, current_state, &halt_reason);
 
         PerformRequestedCacheInvalidation(hr);
 
@@ -130,9 +133,39 @@ struct Jit::Impl final {
     }
 
 private:
+    /// A larger, empty address space, or nullptr if the cache cannot grow (now).
+    std::unique_ptr<A32AddressSpace> BuildGrownAddressSpace() {
+        const size_t new_size = conf.code_cache_max_size;
+        if (new_size <= conf.code_cache_size || !conf.prepare_code_cache_growth || !conf.prepare_code_cache_growth(new_size)) {
+            return nullptr;
+        }
+        A32::UserConfig new_conf = conf;
+        new_conf.code_cache_size = new_size;
+        try {
+            auto result = std::make_unique<A32AddressSpace>(new_conf);
+            result->SetHaltReason(&halt_reason);
+            return result;
+        } catch (const std::bad_alloc&) {
+            return nullptr;
+        }
+    }
+
     void PerformRequestedCacheInvalidation(HaltReason hr) {
-        if (current_address_space.ClearCacheRequested()) {
+        if (current_address_space->ClearCacheRequested()) {
+            // Outside the lock: preparing executable memory can take a while. Invalidations
+            // requested meanwhile are covered, as the new cache is empty.
+            std::unique_ptr<A32AddressSpace> grown = BuildGrownAddressSpace();
+
             std::unique_lock lock{invalidation_mutex};
+            if (grown) {
+                std::fprintf(stderr, "dynarmic: code cache grown from %zu to %zu MiB\n", conf.code_cache_size >> 20, conf.code_cache_max_size >> 20);
+                current_address_space = std::move(grown);
+                conf.code_cache_size = conf.code_cache_max_size;
+                invalidate_entire_cache = false;
+                invalid_cache_ranges.clear();
+                ClearHalt(HaltReason::CacheInvalidation);
+                return;
+            }
             static std::atomic<unsigned> full_clears{0};
             const unsigned n = ++full_clears;
             if (n <= 64 || (n & (n - 1)) == 0) {
@@ -141,7 +174,7 @@ private:
                 std::fprintf(stderr, "dynarmic: code cache (%zu MiB) nearly full, cleared between runs (#%u, %.1f s after the first)\n",
                              conf.code_cache_size >> 20, n, t);
             }
-            current_address_space.ClearCache();
+            current_address_space->ClearCache();
             invalidate_entire_cache = false;
             invalid_cache_ranges.clear();
             ClearHalt(HaltReason::CacheInvalidation);
@@ -153,7 +186,7 @@ private:
             ClearHalt(HaltReason::CacheInvalidation);
 
             if (invalidate_entire_cache) {
-                current_address_space.ClearCache();
+                current_address_space->ClearCache();
 
                 invalidate_entire_cache = false;
                 invalid_cache_ranges.clear();
@@ -161,7 +194,7 @@ private:
             }
 
             if (!invalid_cache_ranges.empty()) {
-                current_address_space.InvalidateCacheRanges(invalid_cache_ranges);
+                current_address_space->InvalidateCacheRanges(invalid_cache_ranges);
 
                 invalid_cache_ranges.clear();
                 return;
@@ -172,7 +205,7 @@ private:
     Jit* jit_interface;
     A32::UserConfig conf;
     A32JitState current_state{};
-    A32AddressSpace current_address_space;
+    std::unique_ptr<A32AddressSpace> current_address_space;
     A32Core core;
 
     volatile u32 halt_reason = 0;

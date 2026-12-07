@@ -15,6 +15,7 @@
 #include <mcl/stdint.hpp>
 
 #include "dynarmic/frontend/decoder/decoder_detail.h"
+#include "dynarmic/frontend/decoder/indexed_table.h"
 #include "dynarmic/frontend/decoder/matcher.h"
 
 namespace Dynarmic::A32 {
@@ -65,14 +66,17 @@ std::vector<ASIMDMatcher<V>> GetASIMDDecodeTable() {
     return table;
 }
 
+namespace detail {
+inline size_t ToFastLookupIndexASIMD(u32 instruction) {
+    return ((instruction >> 8) & 0x00F) | ((instruction >> 16) & 0xFF0);
+}
+}  // namespace detail
+
 template<typename V>
 std::optional<std::reference_wrapper<const ASIMDMatcher<V>>> DecodeASIMD(u32 instruction) {
-    static const auto table = GetASIMDDecodeTable<V>();
+    static const Decoder::IndexedTable<ASIMDMatcher<V>, 0x1000, detail::ToFastLookupIndexASIMD> table{GetASIMDDecodeTable<V>()};
 
-    const auto matches_instruction = [instruction](const auto& matcher) { return matcher.Matches(instruction); };
-
-    auto iter = std::find_if(table.begin(), table.end(), matches_instruction);
-    return iter != table.end() ? std::optional<std::reference_wrapper<const ASIMDMatcher<V>>>(*iter) : std::nullopt;
+    return table.Find(instruction);
 }
 
 }  // namespace Dynarmic::A32

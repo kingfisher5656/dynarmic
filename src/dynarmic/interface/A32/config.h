@@ -242,6 +242,13 @@ struct UserConfig {
     // Maximum size is limited by the maximum length of a x86_64 / arm64 jump.
     size_t code_cache_size = 128 * 1024 * 1024;  // bytes
 
+    /// When the code cache is nearly full and this is larger than code_cache_size, the cache is
+    /// replaced by one of this size instead of being cleared, provided prepare_code_cache_growth
+    /// agrees. It is called between runs, on the thread that runs the guest, and may refuse
+    /// (the cache is then cleared, and it is asked again next time). arm64 backend only.
+    size_t code_cache_max_size = 0;  // bytes
+    bool (*prepare_code_cache_growth)(size_t new_size) = nullptr;
+
     /// Internal use only
     bool very_verbose_debugging_output = false;
 };

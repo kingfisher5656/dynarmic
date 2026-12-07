@@ -674,6 +674,13 @@ void Inst::ClearArgs() {
 }
 
 void Inst::ReplaceUsesWith(Value replacement) {
+    // Point at the final value rather than at another identity. Long straight-line blocks
+    // (C++ static initialisers) otherwise build chains thousands of identities deep, which
+    // every later IsImmediate()/GetType() walks again.
+    while (replacement.IsIdentity()) {
+        replacement = replacement.GetInst()->GetArg(0);
+    }
+
     Invalidate();
 
     op = Opcode::Identity;

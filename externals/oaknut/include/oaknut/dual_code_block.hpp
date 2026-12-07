@@ -225,6 +225,19 @@ inline void ReturnLowCodeSlot(void* slot)
     os_unfair_lock_unlock(&pool.lock);
 }
 
+// One reservation the calling thread's next code block of exactly this size
+// must use (see ReserveNextDualCodeBlock). slot_size is nonzero for a slot.
+struct NextBlockReservation {
+    void* address;
+    std::size_t size;
+    std::size_t slot_size;
+};
+inline NextBlockReservation& GetNextBlockReservation()
+{
+    static thread_local NextBlockReservation reservation;  // zero-initialized
+    return reservation;
+}
+
 /// A slot whose range may no longer be wholly ours (a MAP_FIXED that failed
 /// part-way): never hand it out or unmap it again; its address space is lost.
 inline void RetireLowCodeSlot()
@@ -236,6 +249,29 @@ inline void RetireLowCodeSlot()
 }
 
 }  // namespace detail
+
+/// Sets aside address space for one code block larger than a slot, below the
+/// same limit, or returns nullptr.
+inline void* ReserveLowDualCodeBlock(std::size_t size)
+{
+    return detail::ReserveBelowJIT26Limit(round_page(size));
+}
+
+/// Makes the next DualCodeBlock of this size created on this thread use
+/// `address` (from ReserveLowDualCodeBlock), or a slot if it is nullptr. That
+/// block is never placed anywhere else: its constructor throws std::bad_alloc
+/// instead. Returns false, and changes nothing, if there is no free slot.
+inline bool ReserveNextDualCodeBlock(void* address, std::size_t size)
+{
+    size = round_page(size);
+    std::size_t slot_size = 0;
+    if (address == nullptr)
+        address = detail::TakeLowCodeSlot(size, slot_size);
+    if (address == nullptr)
+        return false;
+    detail::GetNextBlockReservation() = {address, size, slot_size};
+    return true;
+}
 
 /// Sets aside address space for up to `count` later DualCodeBlocks of at most
 /// `slot_size` bytes, below the 64 GiB that iOS 26 JIT debuggers can prepare.
@@ -432,6 +468,19 @@ protected:
     std::uint32_t* MapExecutable(std::size_t size, bool jit26)
     {
         std::size_t slot_size = 0;
+        detail::NextBlockReservation& next = detail::GetNextBlockReservation();
+        if (next.address != nullptr && next.size == size) {
+            const detail::NextBlockReservation taken = next;
+            next = {};
+            void* xmem = mmap(taken.address, size, PROT_READ | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
+            if (xmem != MAP_FAILED) {
+                m_slot_size = taken.slot_size;
+                return static_cast<std::uint32_t*>(xmem);
+            }
+            if (taken.slot_size != 0)
+                detail::RetireLowCodeSlot();
+            return nullptr;
+        }
         void* reserved = detail::TakeLowCodeSlot(size, slot_size);
         if (reserved == nullptr && jit26) {
             void* xmem = mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_ANON | MAP_PRIVATE, -1, 0);

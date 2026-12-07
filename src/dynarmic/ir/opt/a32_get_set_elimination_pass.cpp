@@ -452,10 +452,23 @@ void RegisterPass(IR::Block& block, bool forward_ext_reg_views) {
     }
 }
 
+// FlagsPass runs backwards, so each read of a flag becomes an identity of the previous read,
+// which itself becomes an identity afterwards. In a long block of carry-preserving
+// instructions that chain grows with the block, and every later query of any of its members
+// walks it (quadratic). Values are defined before use, so one forward sweep collapses it.
+void CollapseIdentityChains(IR::Block& block) {
+    for (auto& inst : block) {
+        if (inst.GetOpcode() == IR::Opcode::Identity && inst.GetArg(0).IsIdentity()) {
+            inst.ReplaceUsesWith(inst.GetArg(0));
+        }
+    }
+}
+
 }  // namespace
 
 void A32GetSetElimination(IR::Block& block, A32GetSetEliminationOptions opt) {
     FlagsPass(block);
+    CollapseIdentityChains(block);
     RegisterPass(block, opt.forward_ext_reg_views);
 }
 
