@@ -315,6 +315,24 @@ inline bool UseSpareForNextDualCodeBlock(std::size_t size)
     return found;
 }
 
+/// Returns a spare previously claimed by UseSpareForNextDualCodeBlock on this
+/// thread back to the shared spare pool if no DualCodeBlock has consumed it
+/// yet. Safe to call after TakeSpare() already took ownership (a no-op when no
+/// spare is pending).
+inline void ReturnUnusedSpareForNextDualCodeBlock()
+{
+    detail::NextBlockReservation& next = detail::GetNextBlockReservation();
+    if (next.writable == nullptr)
+        return;
+    detail::SpareCodeBlockPool& pool = detail::GetSpareCodeBlockPool();
+    os_unfair_lock_lock(&pool.lock);
+    if (pool.count < detail::kMaxSpareCodeBlocks) {
+        pool.blocks[pool.count++] = next;
+        next = {};
+    }
+    os_unfair_lock_unlock(&pool.lock);
+}
+
 /// Sets aside address space for up to `count` later DualCodeBlocks of at most
 /// `slot_size` bytes, below the 64 GiB that iOS 26 JIT debuggers can prepare.
 /// Call it early, while the low address space is still free; the slots cost
