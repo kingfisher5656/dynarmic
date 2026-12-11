@@ -291,6 +291,40 @@ inline bool ReserveNextDualCodeBlock(void* address, std::size_t size)
     return true;
 }
 
+/// Reserves address space below kJIT26AddressLimit (preferring a pooled low
+/// slot, else a fresh low hole) for the next DualCodeBlock of `size` bytes on
+/// this thread. Returns false without changing thread state if none is free
+/// or a reservation is already pending.
+inline bool ReserveNextLowDualCodeBlock(std::size_t size)
+{
+    size = round_page(size);
+    if (detail::GetNextBlockReservation().address != nullptr)
+        return false;
+    if (ReserveNextDualCodeBlock(nullptr, size))
+        return true;
+    void* low = detail::ReserveBelowJIT26Limit(size);
+    if (low == nullptr)
+        return false;
+    return ReserveNextDualCodeBlock(low, size);
+}
+
+/// Releases an unconsumed ReserveNextDualCodeBlock /
+/// ReserveNextLowDualCodeBlock reservation on this thread. Safe to call after
+/// MapExecutable() consumed it, or when a spare is pending (no-op).
+inline void CancelNextDualCodeBlockReservation()
+{
+    detail::NextBlockReservation& next = detail::GetNextBlockReservation();
+    if (next.address == nullptr || next.writable != nullptr)
+        return;
+    const detail::NextBlockReservation pending = next;
+    next = {};
+    if (pending.slot_size != 0) {
+        detail::ReturnLowCodeSlot(pending.address);
+    } else {
+        munmap(pending.address, pending.size);
+    }
+}
+
 /// Makes the next DualCodeBlock of this size created on this thread take over
 /// a block from AddSpareDualCodeBlock. Returns false, and changes nothing, if
 /// there is none of exactly this size.
@@ -661,14 +695,19 @@ protected:
 /// may be needed when no JIT debugger is attached any more.
 inline bool AddSpareDualCodeBlock(std::size_t size)
 {
+    const std::size_t rounded = round_page(size);
+    const bool jit26 = detail::UsesJIT26PrepareRegion();
+    if (jit26 && !ReserveNextLowDualCodeBlock(rounded))
+        return false;
     try {
-        DualCodeBlock block{round_page(size)};
+        DualCodeBlock block{rounded};
         // Out of the debugger's reach it would never run.
-        if (detail::UsesJIT26PrepareRegion() &&
-            !detail::EndsBelowJIT26Limit(block.xptr(), round_page(size)))
+        if (jit26 && !detail::EndsBelowJIT26Limit(block.xptr(), rounded))
             return false;
         return block.BecomeSpare();
     } catch (const std::bad_alloc&) {
+        if (jit26)
+            CancelNextDualCodeBlockReservation();
         return false;
     }
 }
