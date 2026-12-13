@@ -447,19 +447,23 @@ CodePtr A32AddressSpace::TryReplay(IR::LocationDescriptor descriptor, bool& coll
     return first.entry;
 }
 
-CodePtr A32AddressSpace::CompileBlock(IR::LocationDescriptor descriptor, size_t& replayed) {
-    if (!reuse_translations)
-        return AddressSpace::Compile(descriptor);
+CodePtr A32AddressSpace::CompileBlock(IR::LocationDescriptor descriptor, size_t& replayed, u32 max_instructions, u32& translated_instructions) {
+    if (!reuse_translations) {
+        auto block = TranslateBlock(descriptor, conf.callbacks, max_instructions, &translated_instructions);
+        return Emit(std::move(block)).entry_point;
+    }
 
     const auto previous_end = std::exchange(last_record_end, 0);
     bool collect = false;
     if (auto entry = TryReplay(descriptor, collect, replayed))
         return entry;
-    if (!collect)
-        return AddressSpace::Compile(descriptor);
+    if (!collect) {
+        auto block = TranslateBlock(descriptor, conf.callbacks, max_instructions, &translated_instructions);
+        return Emit(std::move(block)).entry_point;
+    }
 
     Fetches fetched{*conf.callbacks, A32::LocationDescriptor{descriptor}.PC()};
-    auto block = TranslateBlock(descriptor, &fetched);
+    auto block = TranslateBlock(descriptor, &fetched, max_instructions, &translated_instructions);
     const auto end = block.EndLocation();
     BeginEmit();
     const auto* unlinked = code.wptr<CodePtr>();

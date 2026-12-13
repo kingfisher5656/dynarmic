@@ -32,11 +32,12 @@ protected:
     void AttachTranslations();
     bool reuse_translations = false;
     size_t last_record_end = 0;
+    static constexpr u32 compact_max_instructions = 512;
     CodePtr Compile(IR::LocationDescriptor descriptor) override;
     CodePtr CompileChecked(IR::LocationDescriptor descriptor, size_t& replayed);
-    CodePtr CompileBlock(IR::LocationDescriptor descriptor, size_t& replayed);
+    CodePtr CompileBlock(IR::LocationDescriptor descriptor, size_t& replayed, u32 max_instructions, u32& translated_instructions);
     CodePtr TryReplay(IR::LocationDescriptor descriptor, bool& collect, size_t& replayed);
-    IR::Block TranslateBlock(IR::LocationDescriptor descriptor, A32::TranslateCallbacks* callbacks, bool retry = false) const;
+    IR::Block TranslateBlock(IR::LocationDescriptor descriptor, A32::TranslateCallbacks* callbacks, u32 max_instructions = 0, u32* translated_instructions = nullptr) const;
     EmitConfig GetEmitConfig() override;
     void RegisterNewBasicBlock(IR::LocationDescriptor start, IR::LocationDescriptor end) override;
 

@@ -26,6 +26,7 @@ IR::Block TranslateArm(LocationDescriptor descriptor, TranslateCallbacks* tcb, c
     TranslatorVisitor visitor{block, descriptor, options};
 
     bool should_continue = true;
+    u32 instructions_translated = 0;
     do {
         const u32 arm_pc = visitor.ir.current_location.PC();
         u64 ticks_for_instruction = 1;
@@ -62,11 +63,14 @@ IR::Block TranslateArm(LocationDescriptor descriptor, TranslateCallbacks* tcb, c
 
         visitor.ir.current_location = visitor.ir.current_location.AdvancePC(4);
         block.CycleCount() += ticks_for_instruction;
-    } while (should_continue && CondCanContinue(visitor.cond_state, visitor.ir) && !single_step);
+        ++instructions_translated;
+    } while (should_continue && CondCanContinue(visitor.cond_state, visitor.ir) && !single_step &&
+             (options.max_instructions == 0 || instructions_translated < options.max_instructions));
 
-    if (visitor.cond_state == ConditionalState::Translating || visitor.cond_state == ConditionalState::Trailing || single_step) {
+    const bool hit_limit = options.max_instructions != 0 && instructions_translated >= options.max_instructions;
+    if (visitor.cond_state == ConditionalState::Translating || visitor.cond_state == ConditionalState::Trailing || single_step || hit_limit) {
         if (should_continue) {
-            if (single_step) {
+            if (single_step || hit_limit) {
                 visitor.ir.SetTerm(IR::Term::LinkBlock{visitor.ir.current_location});
             } else {
                 visitor.ir.SetTerm(IR::Term::LinkBlockFast{visitor.ir.current_location});
@@ -75,6 +79,10 @@ IR::Block TranslateArm(LocationDescriptor descriptor, TranslateCallbacks* tcb, c
     }
 
     ASSERT_MSG(block.HasTerminal(), "Terminal has not been set");
+
+    if (options.translated_instructions) {
+        *options.translated_instructions = instructions_translated;
+    }
 
     block.SetEndLocation(visitor.ir.current_location);
 

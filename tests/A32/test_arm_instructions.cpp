@@ -1088,10 +1088,12 @@ TEST_CASE("arm: compact cache preserves long ARM and Thumb blocks", "[A32][compa
     }
 }
 
-TEST_CASE("arm: oversized worker emission retries before publishing", "[A32][compact]") {
+TEST_CASE("arm: oversized worker emission retries with bounded chunks before publishing", "[A32][compact]") {
     struct Env : ArmTestEnv {
         unsigned starts = 0;
+        unsigned reads = 0;
         std::optional<u32> MemoryReadCode(u32 address) override {
+            ++reads;
             if (!address)
                 ++starts;
             return ArmTestEnv::MemoryReadCode(address);
@@ -1103,22 +1105,40 @@ TEST_CASE("arm: oversized worker emission retries before publishing", "[A32][com
         env.code_mem.push_back(thumb ? 0xe7fee7fe : 0xeafffffe);
         auto cfg = GetUserConfig(&env);
         cfg.compact_code_cache = true;
-        cfg.code_cache_size = A32::UserConfig::compact_reserve + 81920;
+        cfg.code_cache_size = A32::UserConfig::compact_reserve + 262144;
         if (thumb)
-            cfg.translation_cache = std::make_shared<Bank>(cfg, 65536);
+            cfg.translation_cache = std::make_shared<Bank>(cfg, 262144);
         A32::Jit jit{cfg};
         jit.SetCpsr(thumb ? 0x1f0 : 0x1d0);
         jit.Regs()[0] = 0x10000;
-        for (int pass = 0; pass < 2; ++pass) {
-            jit.Regs()[15] = 0;
-            env.ticks_left = 1;
+        jit.Regs()[15] = 0;
+        env.ticks_left = 1;
+        jit.Run();
+        // First attempt at PC=0 overflows compact_block_limit and retries with a bounded chunk (> 1 inst).
+        const u32 chunk_bytes = jit.Regs()[15];
+        REQUIRE(chunk_bytes >= 64);
+        REQUIRE(chunk_bytes < 256 * 4);
+        REQUIRE((chunk_bytes & 3) == 0);
+        REQUIRE(jit.Regs()[0] == 0x10000u + (chunk_bytes / 4) * 128);
+        REQUIRE(env.starts == 2u);
+        // Second pass reuses the already-compiled entry without recompiling.
+        jit.Regs()[15] = 0;
+        env.ticks_left = 1;
+        jit.Run();
+        REQUIRE(jit.Regs()[15] == chunk_bytes);
+        REQUIRE(jit.Regs()[0] == 0x10000u + 2 * (chunk_bytes / 4) * 128);
+        REQUIRE(env.starts == 2u);
+        // Running the full 256-instruction dense block stays O(N) instead of O(N^2).
+        jit.Regs()[0] = 0x10000;
+        jit.Regs()[15] = 0;
+        env.ticks_left = 256;
+        while (env.ticks_left)
             jit.Run();
-            REQUIRE(jit.Regs()[15] == 4);
-            REQUIRE(jit.Regs()[0] == 0x10000u + (pass + 1) * 128);
-            REQUIRE(env.starts == 2u);
-        }
+        REQUIRE(jit.Regs()[15] == 256 * 4);
+        REQUIRE(jit.Regs()[0] == 0x10000u + 256 * 128);
+        REQUIRE(env.reads < 4096u);
         if (cfg.translation_cache)
-            REQUIRE(cfg.translation_cache->Inspect().blocks == 0);
+            REQUIRE(cfg.translation_cache->Inspect().blocks >= 2);
     }
 }
 
@@ -1462,5 +1482,37 @@ TEST_CASE("arm: shared slab handles concurrent workers and template replay", "[A
     }
     REQUIRE(slab->GetStats().free_chunks == slab->GetStats().total_chunks);
     REQUIRE(bank->Inspect().shared_hits > 0);
+}
+
+TEST_CASE("arm: slab splits massive branchless ARM and Thumb blocks in linear time", "[A32][slab][compact]") {
+    struct CountingEnv : ArmTestEnv {
+        unsigned reads = 0;
+        std::optional<u32> MemoryReadCode(u32 address) override {
+            ++reads;
+            return ArmTestEnv::MemoryReadCode(address);
+        }
+    };
+    for (bool thumb : {false, true}) {
+        CountingEnv env;
+        constexpr size_t inst_count = 4096;
+        // 4096 branchless ADD r0, #1 followed by B .
+        env.code_mem.assign(thumb ? inst_count / 2 : inst_count, thumb ? 0x30013001 : 0xe2800001);
+        env.code_mem.push_back(thumb ? 0xe7fee7fe : 0xeafffffe);
+        auto slab = std::make_shared<oaknut::CodeSlab>(4 << 20, 2);
+        auto cfg = GetUserConfig(&env);
+        cfg.code_slab = slab;
+        cfg.code_slab_max_bytes = 2 << 20;
+        A32::Jit jit{cfg};
+        jit.SetCpsr(thumb ? 0x1f0 : 0x1d0);
+        jit.Regs()[0] = jit.Regs()[15] = 0;
+        env.ticks_left = inst_count;
+        while (env.ticks_left) {
+            jit.Run();
+        }
+        REQUIRE(jit.Regs()[0] == inst_count);
+        REQUIRE(jit.Regs()[15] == (thumb ? inst_count * 2 : inst_count * 4));
+        // Linear fetch count (no quadratic BufferFull retry blowup).
+        REQUIRE(env.reads <= inst_count + 16);
+    }
 }
 #endif

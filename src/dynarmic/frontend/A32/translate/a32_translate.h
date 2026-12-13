@@ -41,6 +41,12 @@ struct TranslationOptions {
 
     /// End the block after one instruction without changing its descriptor.
     bool single_instruction = false;
+
+    /// Optional upper bound on guest instructions per translated block (0 = unlimited).
+    u32 max_instructions = 0;
+
+    /// Optional out-parameter receiving the exact guest instruction count translated.
+    u32* translated_instructions = nullptr;
 };
 
 /**

@@ -287,10 +287,10 @@ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
 }
 
 IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
-    return TranslateBlock(descriptor, conf.callbacks);
+    return TranslateBlock(descriptor, conf.callbacks, compact_reserve ? compact_max_instructions : 0);
 }
 
-IR::Block A32AddressSpace::TranslateBlock(IR::LocationDescriptor descriptor, A32::TranslateCallbacks* callbacks, bool retry) const {
+IR::Block A32AddressSpace::TranslateBlock(IR::LocationDescriptor descriptor, A32::TranslateCallbacks* callbacks, u32 max_instructions, u32* translated_instructions) const {
     A32::TranslationOptions options{conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions};
     // With page tables, a widened 64-bit access that crosses into the next page has to reach
     // the fallback (as LDRD/STRD already do); otherwise both words would use the first page.
@@ -300,7 +300,8 @@ IR::Block A32AddressSpace::TranslateBlock(IR::LocationDescriptor descriptor, A32
     // callbacks just at page boundaries (which the run's range check covers).
     const bool strict_alignment_checks = !conf.only_detect_misalignment_via_page_table_on_page_boundary && (conf.detect_misaligned_access_via_page_table & (32 | 64)) != 0;
     options.memory_range_fusion = conf.HasOptimization(OptimizationFlag::MemoryRangeFusion) && conf.page_table && !conf.fastmem_pointer && !conf.check_halt_on_memory_access && !strict_alignment_checks;
-    options.single_instruction = retry;
+    options.max_instructions = max_instructions;
+    options.translated_instructions = translated_instructions;
     IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, callbacks, options);
 
     Optimization::PolyfillPass(ir_block, {});
@@ -340,19 +341,29 @@ CodePtr A32AddressSpace::Compile(IR::LocationDescriptor descriptor) {
 }
 
 CodePtr A32AddressSpace::CompileChecked(IR::LocationDescriptor descriptor, size_t& replayed) {
+    u32 translated_instructions = 0;
     if (!compact_reserve)
-        return CompileBlock(descriptor, replayed);
+        return CompileBlock(descriptor, replayed, 0, translated_instructions);
 
-    try {
-        return CompileBlock(descriptor, replayed);
-    } catch (const oaknut::CodeGenerator::BufferFull&) {
-        // An unusually large block reached the write bound before publishing
-        // any links, metadata or template. Keep the current run's return
-        // stack intact. A single guest instruction fits the reserved tail.
-        code.set_write_end(nullptr);
-        code.set_xptr(emit_start_xptr);
-        ProtectCodeMemory();
-        return Emit(TranslateBlock(descriptor, conf.callbacks, true)).entry_point;
+    u32 max_instructions = compact_max_instructions;
+    for (;;) {
+        translated_instructions = 0;
+        try {
+            return CompileBlock(descriptor, replayed, max_instructions, translated_instructions);
+        } catch (const oaknut::CodeGenerator::BufferFull&) {
+            // An unusually dense block reached the write bound before publishing
+            // any links, metadata or template. Rewind the code buffer and retry
+            // with a strictly smaller instruction cap so long branchless blocks
+            // still compile in O(N) time instead of falling back to single-step.
+            code.set_write_end(nullptr);
+            code.set_xptr(emit_start_xptr);
+            ProtectCodeMemory();
+            if (max_instructions <= 1) {
+                throw;
+            }
+            const u32 attempted = translated_instructions ? std::min(max_instructions, translated_instructions) : max_instructions;
+            max_instructions = std::max<u32>(1, attempted / 4);
+        }
     }
 }
 
