@@ -154,6 +154,7 @@ public:
         std::size_t free_chunks = 0;
         std::size_t reserved_floor_chunks = 0;
         std::size_t peak_used_chunks = 0;
+        std::size_t exhausted_allocations = 0;
     };
 
     explicit CodeSlab(std::size_t size, std::size_t reserved_floor_chunks = 0)
@@ -186,6 +187,7 @@ public:
     {
         Lock();
         if (m_free_chunks == 0 || (!is_initial && m_free_chunks <= m_reserved_floor_chunks)) {
+            ++m_exhausted_allocations;
             Unlock();
             return {};
         }
@@ -218,6 +220,7 @@ public:
         Lock();
         const std::size_t floor = is_initial ? 0 : m_reserved_floor_chunks;
         if (m_free_chunks < count + floor) {
+            ++m_exhausted_allocations;
             Unlock();
             return kInvalidChunk;
         }
@@ -242,6 +245,7 @@ public:
                 run_len = 0;
             }
         }
+        ++m_exhausted_allocations;
         Unlock();
         return kInvalidChunk;
     }
@@ -270,7 +274,8 @@ public:
     Stats GetStats() const
     {
         Lock();
-        const Stats stats{m_size, m_total_chunks, m_free_chunks, m_reserved_floor_chunks, m_peak_used_chunks};
+        const Stats stats{m_size, m_total_chunks, m_free_chunks, m_reserved_floor_chunks,
+                          m_peak_used_chunks, m_exhausted_allocations};
         Unlock();
         return stats;
     }
@@ -319,6 +324,7 @@ private:
     std::size_t m_free_chunks;
     const std::size_t m_reserved_floor_chunks;
     std::size_t m_peak_used_chunks = 0;
+    std::size_t m_exhausted_allocations = 0;
     std::array<std::uint64_t, kMaxChunks / 64> m_free_bits{};
 #if defined(__APPLE__)
     mutable os_unfair_lock m_lock = OS_UNFAIR_LOCK_INIT;
