@@ -23,22 +23,43 @@
 
 namespace Dynarmic::Backend::Arm64 {
 
-AddressSpace::AddressSpace(size_t code_cache_size, bool register_exception_handler)
-        : code_cache_size(code_cache_size)
-        , mem(code_cache_size)
-        , code(mem.wptr(), mem.xptr())
+AddressSpace::AddressSpace(size_t code_cache_size, bool register_exception_handler,
+                           std::shared_ptr<oaknut::CodeSlab> code_slab, size_t max_slab_bytes)
+        : code_cache_size(code_slab ? code_slab->size() : code_cache_size)
+        , slab(std::move(code_slab))
+        , mem_owned(slab ? std::nullopt : std::optional<oaknut::ConfigurableCodeBlock>{std::in_place, code_cache_size})
+        , code(CodeBaseW(), CodeBaseX())
         , fastmem_manager(exception_handler) {
-    ASSERT_MSG(code_cache_size <= 128 * 1024 * 1024, "code_cache_size > 128 MiB not currently supported");
+    ASSERT_MSG(this->code_cache_size <= 128 * 1024 * 1024, "code_cache_size > 128 MiB not currently supported");
 
-    if (register_exception_handler) {
-        exception_handler.Register(mem, code_cache_size);
+    slab_chunk_to_owned.fill(-1);
+    if (slab) {
+        ASSERT_MSG(!register_exception_handler, "Slab code cache does not support exception handler fastmem");
+        const auto ch = slab->AllocateChunk(/*is_initial=*/true);
+        if (ch.index == oaknut::CodeSlab::kInvalidChunk) {
+            throw std::bad_alloc{};
+        }
+        const size_t limit_bytes = max_slab_bytes ? std::min(max_slab_bytes, slab->size()) : std::min(code_cache_size, slab->size());
+        max_chunks = std::max<size_t>(1, (limit_bytes + oaknut::CodeSlab::kChunkSize - 1) / oaknut::CodeSlab::kChunkSize);
+        slab_chunk_to_owned[ch.index] = 0;
+        chunks.push_back(OwnedChunk{ch.index, ch.wptr, ch.xptr, 0, {}});
+        current_chunk = 0;
+        code.set_xptr(ch.xptr);
+    } else if (register_exception_handler) {
+        exception_handler.Register(*mem_owned, code_cache_size);
         exception_handler.SetFastmemCallback([this](u64 host_pc) {
             return FastmemCallback(host_pc);
         });
     }
 }
 
-AddressSpace::~AddressSpace() = default;
+AddressSpace::~AddressSpace() {
+    if (slab) {
+        for (const auto& ch : chunks) {
+            slab->FreeChunk(ch.index);
+        }
+    }
+}
 
 CodePtr AddressSpace::Get(IR::LocationDescriptor descriptor) {
     if (const auto iter = block_entries.find(descriptor); iter != block_entries.end()) {
@@ -48,6 +69,29 @@ CodePtr AddressSpace::Get(IR::LocationDescriptor descriptor) {
 }
 
 const AddressSpace::ReverseEntry* AddressSpace::ReverseLookup(CodePtr host_pc) const {
+    if (slab) {
+        const auto base = reinterpret_cast<uintptr_t>(slab->xptr());
+        const auto pc = reinterpret_cast<uintptr_t>(host_pc);
+        if (pc < base || pc - base >= slab->size()) {
+            return nullptr;
+        }
+        const size_t chunk_index = (pc - base) / oaknut::CodeSlab::kChunkSize;
+        const std::int16_t owned = slab_chunk_to_owned[chunk_index];
+        if (owned < 0) {
+            return nullptr;
+        }
+        const auto& ch = chunks[static_cast<size_t>(owned)];
+        const size_t ch_used = (static_cast<size_t>(owned) == current_chunk)
+            ? static_cast<size_t>(code.xptr<CodePtr>() - reinterpret_cast<CodePtr>(ch.xptr))
+            : ch.used_bytes;
+        if (host_pc >= reinterpret_cast<CodePtr>(ch.xptr) + ch_used) {
+            return nullptr;
+        }
+        const auto& entries = ch.reverse_entries;
+        auto it = std::upper_bound(entries.begin(), entries.end(), host_pc,
+                                   [](CodePtr target_pc, const ReverseEntry& e) { return std::less<CodePtr>{}(target_pc, e.first); });
+        return it == entries.begin() ? nullptr : &*std::prev(it);
+    }
     auto it = std::upper_bound(reverse_block_entries.begin(), reverse_block_entries.end(), host_pc,
                                [](CodePtr pc, const ReverseEntry& e) { return std::less<CodePtr>{}(pc, e.first); });
     return it == reverse_block_entries.begin() ? nullptr : &*std::prev(it);
@@ -102,7 +146,21 @@ void AddressSpace::ClearCache() {
     fastmem_patches.clear();
     block_references.clear();
     ClearFastDispatchTable();
-    code.set_offset(prelude_info.end_of_prelude);
+    code.set_write_end(nullptr);
+    if (slab) {
+        for (size_t i = 1; i < chunks.size(); ++i) {
+            slab_chunk_to_owned[chunks[i].index] = -1;
+            slab->FreeChunk(chunks[i].index);
+        }
+        chunks.resize(1);
+        chunks[0].reverse_entries.clear();
+        chunks[0].used_bytes = static_cast<size_t>(prelude_info.end_of_prelude);
+        current_chunk = 0;
+        used_in_completed_chunks = 0;
+        code.set_xptr(reinterpret_cast<u32*>(reinterpret_cast<CodePtr>(chunks[0].xptr) + prelude_info.end_of_prelude));
+    } else {
+        code.set_offset(prelude_info.end_of_prelude);
+    }
 }
 
 void AddressSpace::AllocateFastDispatchTable() {
@@ -114,13 +172,64 @@ void AddressSpace::ClearFastDispatchTable() {
 }
 
 void AddressSpace::DumpDisassembly() const {
-    for (u32* ptr = mem.xptr(); ptr < code.xptr<u32*>(); ptr++) {
+    if (slab) {
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            const auto& ch = chunks[i];
+            const size_t used = (i == current_chunk)
+                ? static_cast<size_t>(code.xptr<CodePtr>() - reinterpret_cast<CodePtr>(ch.xptr))
+                : ch.used_bytes;
+            const u32* end = ch.xptr + used / sizeof(u32);
+            for (u32* ptr = ch.xptr; ptr < end; ptr++) {
+                std::printf("%s", Common::DisassembleAArch64(*ptr, mcl::bit_cast<u64>(ptr)).c_str());
+            }
+        }
+        return;
+    }
+    for (u32* ptr = CodeBaseX(); ptr < code.xptr<u32*>(); ptr++) {
         std::printf("%s", Common::DisassembleAArch64(*ptr, mcl::bit_cast<u64>(ptr)).c_str());
     }
 }
 
-size_t AddressSpace::GetRemainingSize() {
+size_t AddressSpace::GetRemainingSize() const {
+    if (slab) {
+        const size_t used_in_current = static_cast<size_t>(code.xptr<CodePtr>() - reinterpret_cast<CodePtr>(chunks[current_chunk].xptr));
+        return oaknut::CodeSlab::kChunkSize - used_in_current;
+    }
     return code_cache_size - static_cast<size_t>(code.offset());
+}
+
+size_t AddressSpace::TotalUsedBytes() const {
+    if (slab) {
+        const size_t used_in_current = static_cast<size_t>(code.xptr<CodePtr>() - reinterpret_cast<CodePtr>(chunks[current_chunk].xptr));
+        return used_in_completed_chunks + used_in_current;
+    }
+    return static_cast<size_t>(code.offset());
+}
+
+size_t AddressSpace::TotalCapacityBytes() const {
+    if (slab) {
+        return max_chunks * oaknut::CodeSlab::kChunkSize;
+    }
+    return code_cache_size;
+}
+
+bool AddressSpace::TryAllocateNewChunk() {
+    if (!slab || chunks.size() >= max_chunks) {
+        return false;
+    }
+    const auto ch = slab->AllocateChunk(/*is_initial=*/false);
+    if (ch.index == oaknut::CodeSlab::kInvalidChunk) {
+        return false;
+    }
+    auto& prev = chunks[current_chunk];
+    prev.used_bytes = static_cast<size_t>(code.xptr<CodePtr>() - reinterpret_cast<CodePtr>(prev.xptr));
+    used_in_completed_chunks += prev.used_bytes;
+    slab_chunk_to_owned[ch.index] = static_cast<std::int16_t>(chunks.size());
+    chunks.push_back(OwnedChunk{ch.index, ch.wptr, ch.xptr, 0, {}});
+    current_chunk = chunks.size() - 1;
+    code.set_write_end(nullptr);
+    code.set_xptr(ch.xptr);
+    return true;
 }
 
 extern "C" __attribute__((weak)) void LC32ProfileAddCompile(std::uint64_t ticks);
@@ -140,7 +249,7 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
     if (profile) {
         LC32ProfileAddCompile(mach_absolute_time() - start);
         if (&LC32ProfileNoteCodeCache != nullptr) {
-            LC32ProfileNoteCodeCache(code_cache_size - GetRemainingSize(), code_cache_size);
+            LC32ProfileNoteCodeCache(TotalUsedBytes(), TotalCapacityBytes());
         }
     }
     return entry;
@@ -165,15 +274,27 @@ void AddressSpace::BeginEmit() {
     // that new blocks then overwrite, so the guest would resume in an
     // unrelated block. RequestClearIfNearlyFull (below) has the cache cleared
     // between runs instead; this is only a last resort.
-    if (compact_reserve) {
+    if (slab) {
+        if (GetRemainingSize() < compact_block_limit && !TryAllocateNewChunk()) {
+            std::fprintf(stderr, "dynarmic: slab code cache full during a run; clearing now\n");
+            ClearCache();
+        }
+        ASSERT(GetRemainingSize() >= compact_block_limit);
+        emit_start_xptr = code.xptr<u32*>();
+        code.set_write_end(code.wptr<u32*>() + compact_block_limit / sizeof(u32));
+    } else if (compact_reserve) {
         // Never rewind a live worker cache. Bound each new block even on
         // an empty cache so it fits after a clear and makes forward progress.
         // Cached templates are independently bounded to less than 64 KiB.
         ASSERT(GetRemainingSize() >= compact_reserve);
+        emit_start_xptr = code.xptr<u32*>();
         code.set_write_end(code.wptr<u32*>() + compact_block_limit / sizeof(u32));
-    } else if (GetRemainingSize() < 1024 * 1024) {
-        std::fprintf(stderr, "dynarmic: code cache full during a run; clearing now\n");
-        ClearCache();
+    } else {
+        if (GetRemainingSize() < 1024 * 1024) {
+            std::fprintf(stderr, "dynarmic: code cache full during a run; clearing now\n");
+            ClearCache();
+        }
+        emit_start_xptr = code.xptr<u32*>();
     }
 
     UnprotectCodeMemory();
@@ -185,11 +306,19 @@ void AddressSpace::RegisterEntry(IR::LocationDescriptor start, CodePtr entry, st
     }
 
     ASSERT(block_entries.insert({start, entry}).second);
-    ASSERT(reverse_block_entries.empty() || reverse_block_entries.back().first < entry);
-    reverse_block_entries.emplace_back(entry, start);
+    if (slab) {
+        auto& ch = chunks[current_chunk];
+        ASSERT(ch.reverse_entries.empty() || ch.reverse_entries.back().first < entry);
+        ch.reverse_entries.emplace_back(entry, start);
+        ch.used_bytes = static_cast<size_t>(code.xptr<CodePtr>() - reinterpret_cast<CodePtr>(ch.xptr));
+    } else {
+        ASSERT(reverse_block_entries.empty() || reverse_block_entries.back().first < entry);
+        reverse_block_entries.emplace_back(entry, start);
+    }
 }
 
 void AddressSpace::Publish(IR::LocationDescriptor start, IR::LocationDescriptor end, const EmittedBlockInfo& block_info) {
+    code.set_write_end(nullptr);
     const auto entry = block_info.entry_point;
     for (const auto& [offset, patch] : block_info.fastmem_patch_info) {
         fastmem_patches.emplace(entry + offset, patch);
@@ -202,7 +331,7 @@ void AddressSpace::Publish(IR::LocationDescriptor start, IR::LocationDescriptor 
     // Keep the single-block path's cache maintenance local to each patch.
     // Extending the flush backwards slowed cold compilation on ARM64.
     RelinkForDescriptor(start, entry);
-    mem.invalidate(reinterpret_cast<u32*>(entry), block_info.size);
+    InvalidateCode(reinterpret_cast<u32*>(entry), block_info.size);
     ProtectCodeMemory();
 
     RegisterNewBasicBlock(start, end);
@@ -210,6 +339,24 @@ void AddressSpace::Publish(IR::LocationDescriptor start, IR::LocationDescriptor 
 }
 
 void AddressSpace::RequestClearIfNearlyFull() {
+    if (slab) {
+        chunks[current_chunk].used_bytes =
+            static_cast<size_t>(code.xptr<CodePtr>() - reinterpret_cast<CodePtr>(chunks[current_chunk].xptr));
+        if (GetRemainingSize() >= compact_block_limit) {
+            return;
+        }
+        if (TryAllocateNewChunk()) {
+            return;
+        }
+        if (clear_cache_requested) {
+            return;
+        }
+        clear_cache_requested = true;
+        if (halt_reason) {
+            Atomic::Or(halt_reason, static_cast<u32>(HaltReason::CacheInvalidation));
+        }
+        return;
+    }
     const size_t run_reserve = compact_reserve ? compact_reserve : size_t{2} * 1024 * 1024;
     const size_t reserve = halt_reason ? run_reserve : std::min<size_t>(code_cache_size / 4, 16 * 1024 * 1024);
     if (clear_cache_requested || GetRemainingSize() >= reserve) {
@@ -228,7 +375,7 @@ void AddressSpace::LinkPrelude(CodePtr entry, std::span<const Relocation> reloca
     using namespace oaknut::util;
 
     for (auto [ptr_offset, target] : relocations) {
-        CodeGenerator c{mem.wptr(), mem.xptr()};
+        CodeGenerator c{CodeBaseW(), CodeBaseX()};
         c.set_xptr(reinterpret_cast<u32*>(entry + ptr_offset));
 
         switch (target) {
@@ -384,7 +531,7 @@ void AddressSpace::LinkPrelude(CodePtr entry, std::span<const Relocation> reloca
 
 void AddressSpace::LinkTargetBlock(CodePtr entry, IR::LocationDescriptor target, std::span<const BlockRelocation> links) {
     auto& incoming = block_references[target];
-    const auto base = entry - reinterpret_cast<CodePtr>(mem.xptr());
+    const auto base = entry - reinterpret_cast<CodePtr>(CodeBaseX());
     for (const auto& [offset, type] : links) {
         incoming.push_back({base + offset, type});
     }
@@ -396,7 +543,7 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
     using namespace oaknut::util;
 
     for (auto [ptr_offset, type] : block_relocations_list) {
-        CodeGenerator c{mem.wptr(), mem.xptr()};
+        CodeGenerator c{CodeBaseW(), CodeBaseX()};
         c.set_xptr(reinterpret_cast<u32*>(entry_point + ptr_offset));
 
         switch (type) {
@@ -428,23 +575,31 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
     }
 }
 
-void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr, CodePtr* flush_begin) {
+void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr, CodePtr* flush_begin, CodePtr flush_end) {
     const auto references = block_references.find(target_descriptor);
     if (references == block_references.end()) {
         return;
     }
-    const auto base = reinterpret_cast<CodePtr>(mem.xptr());
+    const auto base = reinterpret_cast<CodePtr>(CodeBaseX());
     LinkBlockLinks(base, target_ptr, references->second);
     for (auto [offset, type] : references->second) {
-        // A branch in the preceding block is often just a few instructions
-        // away. Include nearby sites in the new code's cache maintenance.
-        // Invalidations and distant incoming branches still flush immediately.
-        if (flush_begin && *flush_begin - (base + offset) <= 256) {
-            *flush_begin = std::min(*flush_begin, base + offset);
-            continue;
-        }
         const size_t patch_size = type == BlockRelocationType::MoveToScratch1 ? 8 : 4;
-        mem.invalidate(reinterpret_cast<u32*>(base + offset), patch_size);
+        const CodePtr patch_ptr = base + offset;
+        // Include only sites already inside [*flush_begin, flush_end] or within
+        // 256 bytes immediately preceding *flush_begin in the same chunk.
+        if (flush_begin) {
+            const auto patch_u = reinterpret_cast<uintptr_t>(patch_ptr);
+            const auto begin_u = reinterpret_cast<uintptr_t>(*flush_begin);
+            const auto end_u = reinterpret_cast<uintptr_t>(flush_end);
+            if (flush_end && patch_u >= begin_u && patch_u + patch_size <= end_u) {
+                continue;
+            }
+            if (patch_u < begin_u && (begin_u - patch_u) <= 256 && SameChunk(patch_ptr, *flush_begin)) {
+                *flush_begin = patch_ptr;
+                continue;
+            }
+        }
+        InvalidateCode(reinterpret_cast<u32*>(patch_ptr), patch_size);
     }
 }
 

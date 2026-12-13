@@ -330,10 +330,10 @@ CodePtr A32AddressSpace::TryReplay(IR::LocationDescriptor descriptor, bool& coll
     // installs in the last quarter of a cache or near the growth reserve.
     size_t count = 1;
     size_t bytes = first.h.size;
-    const size_t reserve = compact_reserve ? compact_reserve : (size_t{2} << 20);
-    const size_t floor = std::max(reserve, code_cache_size / 4);
     constexpr size_t max_batch_bytes = 8 * 1024;
-    const bool allow_ahead = match == Record::Match::Batch && GetRemainingSize() >= floor + max_batch_bytes;
+    const bool allow_ahead = match == Record::Match::Batch && (slab
+        ? GetRemainingSize() >= compact_block_limit + max_batch_bytes
+        : GetRemainingSize() >= std::max(compact_reserve ? compact_reserve : (size_t{2} << 20), code_cache_size / 4) + max_batch_bytes);
     while (allow_ahead && count < records.size() && bytes < max_batch_bytes) {
         const auto& previous = records[count - 1];
         if (!previous.h.links || previous.Next() >= limit)
@@ -354,8 +354,10 @@ CodePtr A32AddressSpace::TryReplay(IR::LocationDescriptor descriptor, bool& coll
     // up outgoing links. Only sites in earlier batches need relinking.
     static_assert(UINT16_MAX < compact_block_limit);
     BeginEmit();
+    code.set_write_end(nullptr);
     ASSERT(bytes <= GetRemainingSize());
     auto flush_begin = code.xptr<CodePtr>();
+    const auto batch_end = flush_begin + bytes;
     const std::span<Record> batch{records.data(), count};
     for (auto& record : batch) {
         const IR::LocationDescriptor start{record.h.location};
@@ -363,7 +365,7 @@ CodePtr A32AddressSpace::TryReplay(IR::LocationDescriptor descriptor, bool& coll
         std::memcpy(code.wptr<CodePtr>(), record.Code(), record.h.size);
         code.set_offset(code.offset() + static_cast<std::ptrdiff_t>(record.h.size));
         RegisterEntry(start, record.entry, record.h.flags);
-        RelinkForDescriptor(start, record.entry, &flush_begin);
+        RelinkForDescriptor(start, record.entry, &flush_begin, batch_end);
     }
 
     // Consume packed fixups directly. No temporary target maps or
@@ -382,7 +384,7 @@ CodePtr A32AddressSpace::TryReplay(IR::LocationDescriptor descriptor, bool& coll
             LinkTargetBlock(record.entry, target, {&link, 1});
         }
     }
-    mem.invalidate(reinterpret_cast<u32*>(flush_begin), static_cast<size_t>(code.xptr<CodePtr>() - flush_begin));
+    InvalidateCode(reinterpret_cast<u32*>(flush_begin), static_cast<size_t>(code.xptr<CodePtr>() - flush_begin));
     ProtectCodeMemory();
     for (const auto& record : batch) {
         RegisterNewBasicBlock(IR::LocationDescriptor{record.h.location}, IR::LocationDescriptor{record.h.end});

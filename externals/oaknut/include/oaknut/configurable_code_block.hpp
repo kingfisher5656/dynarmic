@@ -3,9 +3,16 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <cstring>
 #include <cstdlib>
 #include <memory>
+#if !defined(__APPLE__)
+#    include <mutex>
+#endif
+#include <new>
 
 #include "oaknut/code_block.hpp"
 
@@ -120,6 +127,195 @@ private:
     std::unique_ptr<CodeBlock> m_single_code;
 #if defined(__APPLE__)
     std::unique_ptr<DualCodeBlock> m_dual_code;
+#endif
+};
+
+/// Shared, single-allocation executable slab partitioned into fixed 256 KiB
+/// chunks. One slab is <= 128 MiB so ARM64 B/BL (+/-128 MiB) reaches any
+/// chunk within the slab without veneers and `wptr - xptr` is constant.
+/// On iOS 26/27 TXM devices, preparing one slab costs a single brk #0xf00d
+/// trap instead of preparing dozens of separate per-thread caches.
+class CodeSlab {
+public:
+    static constexpr std::size_t kChunkSize = 256 * 1024;
+    static constexpr std::size_t kMaxSlabSize = 128 * 1024 * 1024;
+    static constexpr std::size_t kMaxChunks = kMaxSlabSize / kChunkSize;
+    static constexpr std::uint32_t kInvalidChunk = UINT32_MAX;
+
+    struct Chunk {
+        std::uint32_t* wptr = nullptr;
+        std::uint32_t* xptr = nullptr;
+        std::uint32_t index = kInvalidChunk;
+    };
+
+    struct Stats {
+        std::size_t slab_bytes = 0;
+        std::size_t total_chunks = 0;
+        std::size_t free_chunks = 0;
+        std::size_t reserved_floor_chunks = 0;
+    };
+
+    explicit CodeSlab(std::size_t size, std::size_t reserved_floor_chunks = 0)
+        : m_size(NormalizeSize(size))
+        , m_backing(m_size)
+        , m_total_chunks(m_size / kChunkSize)
+        , m_free_chunks(m_total_chunks)
+        , m_reserved_floor_chunks(std::min(reserved_floor_chunks, m_total_chunks / 4))
+    {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        // On TARGET_OS_IPHONE, single-mapped CodeBlock toggles permissions via
+        // whole-region mprotect(RW/RX), which is unsafe to share across threads.
+        if (!m_backing.is_dual_mapped())
+            throw std::bad_alloc{};
+#endif
+        m_free_bits.fill(0);
+        for (std::size_t i = 0; i < m_total_chunks; ++i) {
+            m_free_bits[i / 64] |= (std::uint64_t{1} << (i % 64));
+        }
+    }
+
+    ~CodeSlab() = default;
+
+    CodeSlab(const CodeSlab&) = delete;
+    CodeSlab& operator=(const CodeSlab&) = delete;
+    CodeSlab(CodeSlab&&) = delete;
+    CodeSlab& operator=(CodeSlab&&) = delete;
+
+    Chunk AllocateChunk(bool is_initial = false)
+    {
+        Lock();
+        if (m_free_chunks == 0 || (!is_initial && m_free_chunks <= m_reserved_floor_chunks)) {
+            Unlock();
+            return {};
+        }
+        std::uint32_t index = kInvalidChunk;
+        for (std::size_t word = 0; word < m_free_bits.size(); ++word) {
+            const std::uint64_t bits = m_free_bits[word];
+            if (bits == 0)
+                continue;
+            const unsigned bit = static_cast<unsigned>(__builtin_ctzll(bits));
+            m_free_bits[word] &= ~(std::uint64_t{1} << bit);
+            --m_free_chunks;
+            index = static_cast<std::uint32_t>(word * 64 + bit);
+            break;
+        }
+        Unlock();
+        if (index == kInvalidChunk)
+            return {};
+        return ChunkAt(index);
+    }
+
+    /// Allocates `count` contiguous chunks when available, returning the first
+    /// chunk index or kInvalidChunk.
+    std::uint32_t AllocateContiguous(std::size_t count, bool is_initial = false)
+    {
+        if (count == 0 || count > m_total_chunks)
+            return kInvalidChunk;
+        Lock();
+        const std::size_t floor = is_initial ? 0 : m_reserved_floor_chunks;
+        if (m_free_chunks < count + floor) {
+            Unlock();
+            return kInvalidChunk;
+        }
+        std::size_t run_start = 0;
+        std::size_t run_len = 0;
+        for (std::size_t i = 0; i < m_total_chunks; ++i) {
+            if ((m_free_bits[i / 64] & (std::uint64_t{1} << (i % 64))) != 0) {
+                if (run_len == 0)
+                    run_start = i;
+                if (++run_len == count) {
+                    for (std::size_t j = run_start; j < run_start + count; ++j) {
+                        m_free_bits[j / 64] &= ~(std::uint64_t{1} << (j % 64));
+                    }
+                    m_free_chunks -= count;
+                    Unlock();
+                    return static_cast<std::uint32_t>(run_start);
+                }
+            } else {
+                run_len = 0;
+            }
+        }
+        Unlock();
+        return kInvalidChunk;
+    }
+
+    Chunk ChunkAt(std::uint32_t index) const
+    {
+        if (index >= m_total_chunks)
+            return {};
+        const std::size_t word_offset = (static_cast<std::size_t>(index) * kChunkSize) / sizeof(std::uint32_t);
+        return {m_backing.wptr() + word_offset, m_backing.xptr() + word_offset, index};
+    }
+
+    void FreeChunk(std::uint32_t index)
+    {
+        if (index >= m_total_chunks)
+            return;
+        Lock();
+        const std::uint64_t mask = std::uint64_t{1} << (index % 64);
+        if ((m_free_bits[index / 64] & mask) == 0) {
+            m_free_bits[index / 64] |= mask;
+            ++m_free_chunks;
+        }
+        Unlock();
+    }
+
+    Stats GetStats() const
+    {
+        Lock();
+        const Stats stats{m_size, m_total_chunks, m_free_chunks, m_reserved_floor_chunks};
+        Unlock();
+        return stats;
+    }
+
+    std::size_t size() const { return m_size; }
+    std::uint32_t* xptr() const { return m_backing.xptr(); }
+    std::uint32_t* wptr() const { return m_backing.wptr(); }
+    bool is_dual_mapped() const { return m_backing.is_dual_mapped(); }
+    void protect() { m_backing.protect(); }
+    void unprotect() { m_backing.unprotect(); }
+    void invalidate(std::uint32_t* mem, std::size_t bytes) { m_backing.invalidate(mem, bytes); }
+    void invalidate_all() { m_backing.invalidate_all(); }
+
+private:
+    static std::size_t NormalizeSize(std::size_t size)
+    {
+        if (size == 0)
+            size = kChunkSize;
+        size = ((size + kChunkSize - 1) / kChunkSize) * kChunkSize;
+        if (size > kMaxSlabSize)
+            throw std::bad_alloc{};
+        return size;
+    }
+
+    void Lock() const
+    {
+#if defined(__APPLE__)
+        os_unfair_lock_lock(&m_lock);
+#else
+        m_lock.lock();
+#endif
+    }
+
+    void Unlock() const
+    {
+#if defined(__APPLE__)
+        os_unfair_lock_unlock(&m_lock);
+#else
+        m_lock.unlock();
+#endif
+    }
+
+    const std::size_t m_size;
+    ConfigurableCodeBlock m_backing;
+    const std::size_t m_total_chunks;
+    std::size_t m_free_chunks;
+    const std::size_t m_reserved_floor_chunks;
+    std::array<std::uint64_t, kMaxChunks / 64> m_free_bits{};
+#if defined(__APPLE__)
+    mutable os_unfair_lock m_lock = OS_UNFAIR_LOCK_INIT;
+#else
+    mutable std::mutex m_lock;
 #endif
 };
 

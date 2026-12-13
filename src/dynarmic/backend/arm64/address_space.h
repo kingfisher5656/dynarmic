@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <array>
+#include <memory>
 #include <optional>
 #include <span>
 #include <utility>
@@ -26,7 +28,8 @@ namespace Dynarmic::Backend::Arm64 {
 
 class AddressSpace {
 public:
-    explicit AddressSpace(size_t code_cache_size, bool register_exception_handler = true);
+    explicit AddressSpace(size_t code_cache_size, bool register_exception_handler = true,
+                          std::shared_ptr<oaknut::CodeSlab> code_slab = {}, size_t max_slab_bytes = 0);
     virtual ~AddressSpace();
 
     virtual IR::Block GenerateIR(IR::LocationDescriptor) const = 0;
@@ -61,23 +64,65 @@ protected:
 
     void ProtectCodeMemory() {
 #if defined(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT) || defined(__APPLE__) || defined(__OpenBSD__)
-        mem.protect();
+        if (slab) {
+            slab->protect();
+        } else {
+            mem_owned->protect();
+        }
 #endif
     }
 
     void UnprotectCodeMemory() {
 #if defined(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT) || defined(__APPLE__) || defined(__OpenBSD__)
-        mem.unprotect();
+        if (slab) {
+            slab->unprotect();
+        } else {
+            mem_owned->unprotect();
+        }
 #endif
     }
 
-    size_t GetRemainingSize();
+    u32* CodeBaseX() const {
+        return slab ? slab->xptr() : mem_owned->xptr();
+    }
+
+    u32* CodeBaseW() const {
+        return slab ? slab->wptr() : mem_owned->wptr();
+    }
+
+    u32* Chunk0Xptr() const {
+        return slab ? chunks[0].xptr : mem_owned->xptr();
+    }
+
+    void InvalidateCode(u32* ptr, size_t size) {
+        if (slab) {
+            slab->invalidate(ptr, size);
+        } else {
+            mem_owned->invalidate(ptr, size);
+        }
+    }
+
+    bool SameChunk(CodePtr a, CodePtr b) const {
+        if (!slab) {
+            return true;
+        }
+        const auto base = reinterpret_cast<uintptr_t>(slab->xptr());
+        const auto pa = reinterpret_cast<uintptr_t>(a);
+        const auto pb = reinterpret_cast<uintptr_t>(b);
+        return (pa - base) / oaknut::CodeSlab::kChunkSize == (pb - base) / oaknut::CodeSlab::kChunkSize;
+    }
+
+    size_t GetRemainingSize() const;
+    size_t TotalUsedBytes() const;
+    size_t TotalCapacityBytes() const;
+    bool TryAllocateNewChunk();
     void RequestClearIfNearlyFull();
     // Zero preserves the traditional unbounded emitter and 2 MiB reserve.
     static constexpr size_t compact_block_limit = 64 * 1024;
     size_t compact_reserve = 0;
     bool clear_cache_requested = false;
     volatile u32* halt_reason = nullptr;
+    u32* emit_start_xptr = nullptr;
     virtual CodePtr Compile(IR::LocationDescriptor descriptor);
     EmittedBlockInfo Emit(IR::Block ir_block);
     void BeginEmit();
@@ -86,21 +131,34 @@ protected:
     void LinkPrelude(CodePtr entry, std::span<const Relocation> relocations);
     void LinkTargetBlock(CodePtr entry, IR::LocationDescriptor target, std::span<const BlockRelocation> links);
     void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, std::span<const BlockRelocation> block_relocations_list);
-    void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr, CodePtr* flush_begin = nullptr);
+    void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr, CodePtr* flush_begin = nullptr, CodePtr flush_end = nullptr);
 
     FakeCall FastmemCallback(u64 host_pc);
 
     const size_t code_cache_size;
-    oaknut::ConfigurableCodeBlock mem;
+    std::shared_ptr<oaknut::CodeSlab> slab;
+    std::optional<oaknut::ConfigurableCodeBlock> mem_owned;
     oaknut::CodeGenerator code;
 
     // A IR::LocationDescriptor will have one current CodePtr.
     // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
     tsl::robin_map<IR::LocationDescriptor, CodePtr> block_entries;
-    // Emission only appends. Invalidations leave old host PCs addressable
-    // until the entire code buffer is reset.
+    // Emission only appends within each contiguous buffer/chunk. Invalidations
+    // leave old host PCs addressable until the code buffer is reset.
     using ReverseEntry = std::pair<CodePtr, IR::LocationDescriptor>;
     std::vector<ReverseEntry> reverse_block_entries;
+    struct OwnedChunk {
+        std::uint32_t index = oaknut::CodeSlab::kInvalidChunk;
+        u32* wptr = nullptr;
+        u32* xptr = nullptr;
+        size_t used_bytes = 0;
+        std::vector<ReverseEntry> reverse_entries;
+    };
+    std::vector<OwnedChunk> chunks;
+    std::array<std::int16_t, oaknut::CodeSlab::kMaxChunks> slab_chunk_to_owned{};
+    size_t current_chunk = 0;
+    size_t max_chunks = 0;
+    size_t used_in_completed_chunks = 0;
     const ReverseEntry* ReverseLookup(CodePtr host_pc) const;
     // Relinking only needs the incoming patch sites, relative to the
     // address space. All sites survive until the code buffer is reset.

@@ -269,13 +269,17 @@ static void* EmitInlineExclusiveFallbackTrampoline(oaknut::CodeGenerator& code, 
 }
 
 A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
-        : AddressSpace(conf.code_cache_size, conf.fastmem_pointer.has_value())
+        : AddressSpace(conf.code_cache_size, conf.fastmem_pointer.has_value(),
+                       conf.code_slab, conf.code_slab_max_bytes)
         , conf(conf) {
     ASSERT(!(conf.write_page_table && conf.fastmem_pointer));
     AttachTranslations();
     AllocateFastDispatchTable();
     EmitPrelude();
-    if (conf.compact_code_cache && !conf.fastmem_pointer && !conf.very_verbose_debugging_output) {
+    if (slab) {
+        compact_reserve = compact_block_limit;
+        ASSERT(GetRemainingSize() >= compact_reserve);
+    } else if (conf.compact_code_cache && !conf.fastmem_pointer && !conf.very_verbose_debugging_output) {
         compact_reserve = A32::UserConfig::compact_reserve;
         static_assert(A32::UserConfig::compact_reserve >= compact_block_limit);
         ASSERT(GetRemainingSize() >= compact_reserve + compact_block_limit);
@@ -337,14 +341,14 @@ CodePtr A32AddressSpace::CompileChecked(IR::LocationDescriptor descriptor, size_
     if (!compact_reserve)
         return CompileBlock(descriptor, replayed);
 
-    const auto start = code.offset();
     try {
         return CompileBlock(descriptor, replayed);
     } catch (const oaknut::CodeGenerator::BufferFull&) {
         // An unusually large block reached the write bound before publishing
         // any links, metadata or template. Keep the current run's return
         // stack intact. A single guest instruction fits the reserved tail.
-        code.set_offset(start);
+        code.set_write_end(nullptr);
+        code.set_xptr(emit_start_xptr);
         ProtectCodeMemory();
         return Emit(TranslateBlock(descriptor, conf.callbacks, true)).entry_point;
     }
@@ -602,9 +606,12 @@ void A32AddressSpace::EmitPrelude() {
     code.l(l_inline_reservations);
     code.dx(mcl::bit_cast<u64>(inline_exclusive_context.reservations));
 
-    prelude_info.end_of_prelude = code.offset();
+    prelude_info.end_of_prelude = code.xptr<CodePtr>() - reinterpret_cast<CodePtr>(Chunk0Xptr());
+    if (slab) {
+        chunks[0].used_bytes = static_cast<size_t>(prelude_info.end_of_prelude);
+    }
 
-    mem.invalidate(reinterpret_cast<u32*>(mem.xptr()), prelude_info.end_of_prelude);
+    InvalidateCode(Chunk0Xptr(), static_cast<size_t>(prelude_info.end_of_prelude));
     ProtectCodeMemory();
 }
 
@@ -677,7 +684,7 @@ void A32AddressSpace::RegisterNewBasicBlock(IR::LocationDescriptor start, IR::Lo
     const A32::LocationDescriptor end_location{end};
     block_ranges.AddRange(descriptor.PC(), end_location.PC() - 1, descriptor);
     if (conf.report_code_cache_usage) {
-        const size_t used = code_cache_size - GetRemainingSize();
+        const size_t used = TotalUsedBytes();
         if (used > reported_bytes) {
             constexpr size_t mib = 1024 * 1024;
             reported_bytes = (used + mib - 1) & ~(mib - 1);

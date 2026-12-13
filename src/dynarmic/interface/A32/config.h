@@ -15,6 +15,10 @@
 #include "dynarmic/interface/A32/arch_version.h"
 #include "dynarmic/interface/optimization_flags.h"
 
+namespace oaknut {
+class CodeSlab;
+}  // namespace oaknut
+
 namespace Dynarmic {
 class ExclusiveMonitor;
 }  // namespace Dynarmic
@@ -249,6 +253,13 @@ struct UserConfig {
     // Minimum size is about 8MiB. Maximum size is about 128MiB (arm64 host) or 2GiB (x64 host).
     // Maximum size is limited by the maximum length of a x86_64 / arm64 jump.
     size_t code_cache_size = 128 * 1024 * 1024;  // bytes
+
+    /// Optional shared chunked code slab (AArch64 backend only, incompatible with fastmem).
+    /// When set, this JIT allocates 256 KiB chunks from the slab on demand up to
+    /// code_slab_max_bytes (defaulting to code_cache_size), eliminating separate per-thread
+    /// executable mappings and mid-launch cache-growth clears.
+    std::shared_ptr<oaknut::CodeSlab> code_slab{};
+    size_t code_slab_max_bytes = 0;
 
     /// When the code cache is nearly full and this is larger than code_cache_size, the cache is
     /// replaced by one of this size instead of being cleared, provided prepare_code_cache_growth

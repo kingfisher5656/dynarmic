@@ -12,6 +12,9 @@
 #include "dynarmic/frontend/A32/a32_location_descriptor.h"
 #include "dynarmic/interface/A32/a32.h"
 #include "dynarmic/interface/A32/translation_cache.h"
+#if defined(__aarch64__)
+#include <oaknut/configurable_code_block.hpp>
+#endif
 
 using namespace Dynarmic;
 
@@ -1332,5 +1335,132 @@ TEST_CASE("arm: replay checks execute permission and tolerates a full bank", "[A
         REQUIRE(snapshot.rejected == (capacity == 80 ? 0u : 1u));
         REQUIRE(snapshot.blocks == (capacity == 80 ? 0u : 1u));
     }
+}
+
+TEST_CASE("arm: shared slab grows seamlessly across 256 KiB chunks without clears", "[A32][slab]") {
+    ArmTestEnv env;
+    for (size_t n = 0; n < 4096; ++n) {
+        env.code_mem.push_back(0xe2800001);  // ADD r0, #1
+        env.code_mem.push_back(0xeaffffff);  // B next
+    }
+    auto slab = std::make_shared<oaknut::CodeSlab>(2 << 20, 2);
+    auto cfg = GetUserConfig(&env);
+    cfg.code_slab = slab;
+    cfg.code_slab_max_bytes = 2 << 20;
+    A32::Jit jit{cfg};
+    jit.SetCpsr(0x1d0);
+    jit.Regs()[0] = 0;
+    jit.Regs()[15] = 0;
+    env.ticks_left = 8192;
+    const auto reason = jit.Run();
+    REQUIRE_FALSE(Has(reason, HaltReason::CacheInvalidation));
+    REQUIRE(jit.Regs()[0] == 4096);
+    REQUIRE(env.ticks_left == 0);
+    // Must have grown across multiple 256 KiB chunks without halting.
+    const auto stats = slab->GetStats();
+    REQUIRE(stats.total_chunks == 8);
+    REQUIRE(stats.total_chunks - stats.free_chunks >= 2);
+}
+
+TEST_CASE("arm: shared slab enforces per-JIT cap, reserved floor, and non-monotonic recycling", "[A32][slab]") {
+    ArmTestEnv envA, envB;
+    for (size_t n = 0; n < 4096; ++n) {
+        envA.code_mem.push_back(0xe2800001);  // ADD r0, #1
+        envA.code_mem.push_back(0xeaffffff);  // B next
+        envB.code_mem.push_back(0xe2800002);  // ADD r0, #2
+        envB.code_mem.push_back(0xeaffffff);  // B next
+    }
+    // 1.5 MiB = 6 chunks total, 2 reserved floor chunks for fresh JITs.
+    auto slab = std::make_shared<oaknut::CodeSlab>(6 * oaknut::CodeSlab::kChunkSize, 2);
+    auto cfgA = GetUserConfig(&envA);
+    cfgA.code_slab = slab;
+    cfgA.code_slab_max_bytes = 3 * oaknut::CodeSlab::kChunkSize;
+    cfgA.processor_id = 0;
+    auto cfgB = GetUserConfig(&envB);
+    cfgB.code_slab = slab;
+    cfgB.code_slab_max_bytes = 3 * oaknut::CodeSlab::kChunkSize;
+    cfgB.processor_id = 1;
+
+    A32::Jit jitA{cfgA};
+    A32::Jit jitB{cfgB};
+    REQUIRE(slab->GetStats().free_chunks == 4);
+
+    // Run jitA until it hits its 3-chunk cap and requests between-runs clear.
+    jitA.SetCpsr(0x1d0);
+    jitA.Regs()[0] = jitA.Regs()[15] = 0;
+    envA.ticks_left = 8192;
+    for (int i = 0; i < 64 && envA.ticks_left; ++i) {
+        jitA.Run();
+    }
+    REQUIRE(jitA.Regs()[0] == 4096);
+
+    // Clear jitA -> returns chunks[1..N] (non-monotonic relative to jitB's chunks).
+    jitA.ClearCache();
+    jitA.Regs()[0] = jitA.Regs()[15] = 0;
+    envA.ticks_left = 10;
+    jitA.Run();
+    REQUIRE(jitA.Regs()[0] == 5);
+
+    // Run jitB -> allocates recycled chunks at lower/higher addresses and runs cleanly.
+    jitB.SetCpsr(0x1d0);
+    jitB.Regs()[0] = jitB.Regs()[15] = 0;
+    envB.ticks_left = 8192;
+    for (int i = 0; i < 64 && envB.ticks_left; ++i) {
+        jitB.Run();
+    }
+    REQUIRE(jitB.Regs()[0] == 8192);
+
+    // Even when growth chunks are exhausted, reserved floor lets a fresh JIT construct!
+    ArmTestEnv envC = envA;
+    auto cfgC = GetUserConfig(&envC);
+    cfgC.code_slab = slab;
+    cfgC.code_slab_max_bytes = 2 * oaknut::CodeSlab::kChunkSize;
+    cfgC.processor_id = 2;
+    A32::Jit jitC{cfgC};
+    jitC.SetCpsr(0x1d0);
+    jitC.Regs()[0] = jitC.Regs()[15] = 0;
+    envC.ticks_left = 20;
+    jitC.Run();
+    REQUIRE(jitC.Regs()[0] == 10);
+}
+
+TEST_CASE("arm: shared slab handles concurrent workers and template replay", "[A32][slab][templates]") {
+    ArmTestEnv base;
+    for (size_t n = 0; n < 512; ++n) {
+        base.code_mem.push_back(0xe2800001);
+        base.code_mem.push_back(0xeaffffff);
+    }
+    auto slab = std::make_shared<oaknut::CodeSlab>(8 << 20, 8);
+    auto cfg0 = GetUserConfig(&base);
+    cfg0.code_slab = slab;
+    cfg0.code_slab_max_bytes = 2 << 20;
+    auto bank = std::make_shared<Bank>(cfg0, 1 << 20);
+    cfg0.translation_cache = bank;
+
+    std::array<std::thread, 8> workers;
+    std::array<u32, 8> results{};
+    for (size_t i = 0; i < workers.size(); ++i) {
+        workers[i] = std::thread([&, i] {
+            ArmTestEnv env = base;
+            auto cfg = cfg0;
+            cfg.callbacks = &env;
+            cfg.processor_id = i;
+            A32::Jit jit{cfg};
+            jit.SetCpsr(0x1d0);
+            jit.Regs()[0] = static_cast<u32>(i * 10);
+            jit.Regs()[15] = 0;
+            env.ticks_left = 1024;
+            while (env.ticks_left) {
+                jit.Run();
+            }
+            results[i] = jit.Regs()[0];
+        });
+    }
+    for (auto& t : workers) t.join();
+    for (size_t i = 0; i < results.size(); ++i) {
+        REQUIRE(results[i] == i * 10 + 512);
+    }
+    REQUIRE(slab->GetStats().free_chunks == slab->GetStats().total_chunks);
+    REQUIRE(bank->Inspect().shared_hits > 0);
 }
 #endif
