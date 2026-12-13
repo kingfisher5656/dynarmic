@@ -54,8 +54,19 @@ private:
         EmitFunctionType m_fn;
     };
 
+    void add_wb(Writeback wb)
+    {
+        if (m_inline_count < m_inline_wbs.size()) {
+            m_inline_wbs[m_inline_count++] = wb;
+        } else {
+            m_overflow_wbs.emplace_back(wb);
+        }
+    }
+
     std::optional<std::ptrdiff_t> m_offset;
-    std::vector<Writeback> m_wbs;
+    std::uint8_t m_inline_count = 0;
+    std::array<Writeback, 4> m_inline_wbs;
+    std::vector<Writeback> m_overflow_wbs;
 };
 
 template<typename Policy>
@@ -77,11 +88,19 @@ public:
 
         const auto target_offset = Policy::offset();
         label.m_offset = target_offset;
-        for (auto& wb : label.m_wbs) {
+        for (std::uint8_t i = 0; i < label.m_inline_count; ++i) {
+            const auto& wb = label.m_inline_wbs[i];
             const std::uint32_t value = wb.m_fn(wb.m_wb_offset, target_offset);
             Policy::set_at_offset(wb.m_wb_offset, value, wb.m_mask);
         }
-        label.m_wbs.clear();
+        label.m_inline_count = 0;
+        if (!label.m_overflow_wbs.empty()) {
+            for (const auto& wb : label.m_overflow_wbs) {
+                const std::uint32_t value = wb.m_fn(wb.m_wb_offset, target_offset);
+                Policy::set_at_offset(wb.m_wb_offset, value, wb.m_mask);
+            }
+            label.m_overflow_wbs.clear();
+        }
     }
 
 #include "oaknut/impl/mnemonics_fpsimd_v8.0.inc.hpp"

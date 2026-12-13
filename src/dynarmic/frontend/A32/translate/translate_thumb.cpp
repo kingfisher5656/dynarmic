@@ -44,10 +44,28 @@ bool IsUnconditionalInstruction(bool is_thumb_16, u32 instruction) {
     return false;
 }
 
-std::optional<std::tuple<u32, ThumbInstSize>> ReadThumbInstruction(u32 arm_pc, TranslateCallbacks* tcb) {
+struct ThumbWordCache {
+    u32 addr = 1;  // odd = empty
+    u32 word = 0;
+
+    std::optional<u32> Read(u32 aligned_addr, TranslateCallbacks* tcb) {
+        if (aligned_addr == addr) {
+            return word;
+        }
+        const auto fetched = tcb->MemoryReadCode(aligned_addr);
+        if (!fetched) {
+            return std::nullopt;
+        }
+        addr = aligned_addr;
+        word = *fetched;
+        return word;
+    }
+};
+
+std::optional<std::tuple<u32, ThumbInstSize>> ReadThumbInstruction(u32 arm_pc, TranslateCallbacks* tcb, ThumbWordCache& cache) {
     u32 instruction;
 
-    const std::optional<u32> first_part = tcb->MemoryReadCode(arm_pc & 0xFFFFFFFC);
+    const std::optional<u32> first_part = cache.Read(arm_pc & 0xFFFFFFFC, tcb);
     if (!first_part)
         return std::nullopt;
 
@@ -67,7 +85,7 @@ std::optional<std::tuple<u32, ThumbInstSize>> ReadThumbInstruction(u32 arm_pc, T
 
     instruction <<= 16;
 
-    const std::optional<u32> second_part = tcb->MemoryReadCode((arm_pc + 2) & 0xFFFFFFFC);
+    const std::optional<u32> second_part = cache.Read((arm_pc + 2) & 0xFFFFFFFC, tcb);
     if (!second_part)
         return std::nullopt;
 
@@ -106,6 +124,7 @@ IR::Block TranslateThumb(LocationDescriptor descriptor, TranslateCallbacks* tcb,
     IR::Block block{descriptor};
     TranslatorVisitor visitor{block, descriptor, options};
 
+    ThumbWordCache word_cache;
     bool should_continue = true;
     do {
         const u32 arm_pc = visitor.ir.current_location.PC();
@@ -116,7 +135,7 @@ IR::Block TranslateThumb(LocationDescriptor descriptor, TranslateCallbacks* tcb,
             break;
         }
 
-        if (const auto maybe_instruction = ReadThumbInstruction(arm_pc, tcb)) {
+        if (const auto maybe_instruction = ReadThumbInstruction(arm_pc, tcb, word_cache)) {
             const auto [thumb_instruction, inst_size] = *maybe_instruction;
             const bool is_thumb_16 = inst_size == ThumbInstSize::Thumb16;
             visitor.current_instruction_size = is_thumb_16 ? 2 : 4;

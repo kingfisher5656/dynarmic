@@ -146,11 +146,20 @@ public:
     void SetName(unsigned value) { name = value; }
     unsigned GetName() const { return name; }
 
+    // Backend register-allocator O(1) location tag (fits in padding after `op`).
+    static constexpr u8 kInvalidRALoc = 0xFF;
+    u8 GetRALoc() const { return ra_loc; }
+    void SetRALoc(u8 loc) const { ra_loc = loc; }
+    bool IsRADefined() const { return ra_defined; }
+    void SetRADefined() const { ra_defined = true; }
+
 private:
     void Use(const Value& value);
     void UndoUse(const Value& value);
 
     Opcode op;
+    mutable u8 ra_loc = kInvalidRALoc;
+    mutable bool ra_defined = false;
     unsigned use_count = 0;
     unsigned name = 0;
     std::array<Value, max_arg_count> args;

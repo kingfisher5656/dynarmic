@@ -33,6 +33,34 @@ inline SharedLabel GenSharedLabel() {
     return std::make_shared<oaknut::Label>();
 }
 
+struct DeferredMemEmit {
+    enum class Kind : u8 {
+        Lambda,
+        InlineRead8,
+        InlineRead16,
+        InlineRead32,
+        InlineRead64,
+        InlineRead128,
+        InlineWrite8,
+        InlineWrite16,
+        InlineWrite32,
+        InlineWrite64,
+        InlineWrite128,
+        HostedRead32,
+        HostedRead64,
+        HostedWrite32,
+        HostedWrite64,
+    };
+    Kind kind = Kind::Lambda;
+    bool flag = false;  // ordered (inline) or is_vector (hosted)
+    u8 addr_reg = 0;
+    u8 value_reg = 0;
+    u32 offset_or_lambda = 0;
+    u32 fallback_label = 0;
+    u32 end_label = 0;
+    IR::Inst* inst = nullptr;
+};
+
 struct EmitContext {
     IR::Block& block;
     RegAlloc& reg_alloc;
@@ -41,7 +69,31 @@ struct EmitContext {
     FpsrManager& fpsr;
     FastmemManager& fastmem;
 
-    std::vector<std::function<void()>> deferred_emits;
+    std::vector<oaknut::Label>& labels;
+    std::vector<DeferredMemEmit>& deferred_items;
+    std::vector<std::function<void()>>& deferred_lambdas;
+
+    u32 AllocLabel() {
+        const u32 id = static_cast<u32>(labels.size());
+        labels.emplace_back();
+        return id;
+    }
+
+    void DeferLambda(std::function<void()> fn) {
+        const u32 idx = static_cast<u32>(deferred_lambdas.size());
+        deferred_lambdas.emplace_back(std::move(fn));
+        deferred_items.push_back(DeferredMemEmit{DeferredMemEmit::Kind::Lambda, false, 0, 0, idx, 0, 0, nullptr});
+    }
+
+    // Backwards-compatible sink for rare deferred lambdas (fastmem/exclusive).
+    struct DeferredLambdaAdapter {
+        EmitContext* owner;
+        template<typename Fn>
+        void emplace_back(Fn&& fn) {
+            owner->DeferLambda(std::forward<Fn>(fn));
+        }
+    };
+    DeferredLambdaAdapter deferred_emits{this};
 
     // HostFlagForwarding state (A32):
     // the block's condition check is being emitted (record flags_entry_offset)

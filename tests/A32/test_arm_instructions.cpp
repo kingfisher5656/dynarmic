@@ -1115,7 +1115,7 @@ TEST_CASE("arm: oversized worker emission retries before publishing", "[A32][com
             jit.Run();
             REQUIRE(jit.Regs()[15] == 4);
             REQUIRE(jit.Regs()[0] == 0x10000u + (pass + 1) * 128);
-            REQUIRE(env.starts == (thumb ? 4u : 2u));
+            REQUIRE(env.starts == 2u);
         }
         if (cfg.translation_cache)
             REQUIRE(cfg.translation_cache->Inspect().blocks == 0);

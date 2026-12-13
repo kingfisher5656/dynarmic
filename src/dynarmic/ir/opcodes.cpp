@@ -6,7 +6,9 @@
 #include "dynarmic/ir/opcodes.h"
 
 #include <array>
-#include <vector>
+
+#include <mcl/assert.hpp>
+#include <mcl/stdint.hpp>
 
 #include "dynarmic/ir/type.h"
 
@@ -19,7 +21,14 @@ namespace OpcodeInfo {
 struct Meta {
     const char* name;
     Type type;
-    std::vector<Type> arg_types;
+    u8 num_args;
+    std::array<Type, 4> arg_types;
+
+    template<typename... Args>
+    constexpr Meta(const char* name, Type type, Args... args)
+            : name(name), type(type), num_args(static_cast<u8>(sizeof...(Args))), arg_types{args...} {
+        static_assert(sizeof...(Args) <= 4);
+    }
 };
 
 constexpr Type Void = Type::Void;
@@ -40,10 +49,10 @@ constexpr Type Cond = Type::Cond;
 constexpr Type Table = Type::Table;
 constexpr Type AccType = Type::AccType;
 
-static const std::array opcode_info{
-#define OPCODE(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
-#define A32OPC(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
-#define A64OPC(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
+static constexpr std::array opcode_info{
+#define OPCODE(name, type, ...) Meta{#name, type __VA_OPT__(, ) __VA_ARGS__},
+#define A32OPC(name, type, ...) Meta{#name, type __VA_OPT__(, ) __VA_ARGS__},
+#define A64OPC(name, type, ...) Meta{#name, type __VA_OPT__(, ) __VA_ARGS__},
 #include "./opcodes.inc"
 #undef OPCODE
 #undef A32OPC
@@ -53,19 +62,24 @@ static const std::array opcode_info{
 }  // namespace OpcodeInfo
 
 Type GetTypeOf(Opcode op) {
-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).type;
+    DEBUG_ASSERT(static_cast<size_t>(op) < OpcodeInfo::opcode_info.size());
+    return OpcodeInfo::opcode_info[static_cast<size_t>(op)].type;
 }
 
 size_t GetNumArgsOf(Opcode op) {
-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).arg_types.size();
+    DEBUG_ASSERT(static_cast<size_t>(op) < OpcodeInfo::opcode_info.size());
+    return OpcodeInfo::opcode_info[static_cast<size_t>(op)].num_args;
 }
 
 Type GetArgTypeOf(Opcode op, size_t arg_index) {
-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).arg_types.at(arg_index);
+    DEBUG_ASSERT(static_cast<size_t>(op) < OpcodeInfo::opcode_info.size());
+    DEBUG_ASSERT(arg_index < OpcodeInfo::opcode_info[static_cast<size_t>(op)].num_args);
+    return OpcodeInfo::opcode_info[static_cast<size_t>(op)].arg_types[arg_index];
 }
 
 std::string GetNameOf(Opcode op) {
-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).name;
+    DEBUG_ASSERT(static_cast<size_t>(op) < OpcodeInfo::opcode_info.size());
+    return OpcodeInfo::opcode_info[static_cast<size_t>(op)].name;
 }
 
 }  // namespace Dynarmic::IR

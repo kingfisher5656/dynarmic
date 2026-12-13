@@ -12,7 +12,8 @@
 namespace Dynarmic::Optimization {
 
 void IdentityRemovalPass(IR::Block& block) {
-    std::vector<IR::Inst*> to_invalidate;
+    thread_local std::vector<IR::Inst*> to_invalidate;
+    to_invalidate.clear();
 
     auto iter = block.begin();
     while (iter != block.end()) {

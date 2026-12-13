@@ -41,6 +41,7 @@ class intrusive_list_sentinel final : public intrusive_list_node<T> {
     using intrusive_list_node<T>::next;
     using intrusive_list_node<T>::prev;
     using intrusive_list_node<T>::is_sentinel_;
+    friend class intrusive_list<T>;
 
 public:
     intrusive_list_sentinel()
@@ -146,6 +147,41 @@ public:
     using const_iterator = intrusive_list_iterator<const value_type>;
     using reverse_iterator = std::reverse_iterator<iterator>;
     using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+
+    intrusive_list() = default;
+    intrusive_list(const intrusive_list&) = delete;
+    intrusive_list& operator=(const intrusive_list&) = delete;
+
+    intrusive_list(intrusive_list&& other) noexcept
+    {
+        if (!other.empty()) {
+            root.next = other.root.next;
+            root.prev = other.root.prev;
+            root.next->prev = &root;
+            root.prev->next = &root;
+            other.root.next = &other.root;
+            other.root.prev = &other.root;
+        }
+    }
+
+    intrusive_list& operator=(intrusive_list&& other) noexcept
+    {
+        if (this == &other) {
+            return *this;
+        }
+        if (other.empty()) {
+            root.next = &root;
+            root.prev = &root;
+        } else {
+            root.next = other.root.next;
+            root.prev = other.root.prev;
+            root.next->prev = &root;
+            root.prev->next = &root;
+            other.root.next = &other.root;
+            other.root.prev = &other.root;
+        }
+        return *this;
+    }
 
     /**
      * Inserts a node at the given location indicated by an iterator.
@@ -283,7 +319,7 @@ public:
      */
     bool empty() const
     {
-        return root->next == root.get();
+        return root.next == &root;
     }
 
     /**
@@ -336,12 +372,12 @@ public:
     }
 
     // Iterator interface
-    iterator begin() { return iterator(root->next); }
-    const_iterator begin() const { return const_iterator(root->next); }
+    iterator begin() { return iterator(root.next); }
+    const_iterator begin() const { return const_iterator(root.next); }
     const_iterator cbegin() const { return begin(); }
 
-    iterator end() { return iterator(root.get()); }
-    const_iterator end() const { return const_iterator(root.get()); }
+    iterator end() { return iterator(&root); }
+    const_iterator end() const { return const_iterator(&root); }
     const_iterator cend() const { return end(); }
 
     reverse_iterator rbegin() { return reverse_iterator(end()); }
@@ -386,11 +422,42 @@ public:
      */
     void swap(intrusive_list& other) noexcept
     {
-        root.swap(other.root);
+        if (this == &other) {
+            return;
+        }
+        const bool this_empty = empty();
+        const bool other_empty = other.empty();
+        if (this_empty && other_empty) {
+            return;
+        }
+        if (this_empty) {
+            root.next = other.root.next;
+            root.prev = other.root.prev;
+            root.next->prev = &root;
+            root.prev->next = &root;
+            other.root.next = &other.root;
+            other.root.prev = &other.root;
+            return;
+        }
+        if (other_empty) {
+            other.root.next = root.next;
+            other.root.prev = root.prev;
+            other.root.next->prev = &other.root;
+            other.root.prev->next = &other.root;
+            root.next = &root;
+            root.prev = &root;
+            return;
+        }
+        std::swap(root.next, other.root.next);
+        std::swap(root.prev, other.root.prev);
+        root.next->prev = &root;
+        root.prev->next = &root;
+        other.root.next->prev = &other.root;
+        other.root.prev->next = &other.root;
     }
 
 private:
-    std::shared_ptr<intrusive_list_node<T>> root = std::make_shared<intrusive_list_sentinel<T>>();
+    intrusive_list_sentinel<T> root;
 };
 
 /**

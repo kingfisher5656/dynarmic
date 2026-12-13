@@ -129,34 +129,34 @@ struct detail {
 #endif
     template<typename Visitor, typename... Args, typename CallRetT>
     struct VisitorCaller<CallRetT (Visitor::*)(Args...)> {
-        template<size_t... iota>
-        static auto Make(std::integer_sequence<size_t, iota...>,
-                         CallRetT (Visitor::*const fn)(Args...),
-                         const std::array<opcode_type, sizeof...(iota)> arg_masks,
-                         const std::array<size_t, sizeof...(iota)> arg_shifts) {
+        template<CallRetT (Visitor::*fn)(Args...), auto arg_masks, auto arg_shifts, size_t... iota>
+        static CallRetT Call(Visitor& v, opcode_type instruction, std::integer_sequence<size_t, iota...>) {
+            (void)instruction;
+            return (v.*fn)(static_cast<Args>((instruction & arg_masks[iota]) >> arg_shifts[iota])...);
+        }
+
+        template<CallRetT (Visitor::*fn)(Args...), auto arg_masks, auto arg_shifts>
+        static constexpr auto Make() {
             static_assert(std::is_same_v<visitor_type, Visitor>, "Member function is not from Matcher's Visitor");
-            return [fn, arg_masks, arg_shifts](Visitor& v, opcode_type instruction) {
-                (void)instruction;
-                (void)arg_masks;
-                (void)arg_shifts;
-                return (v.*fn)(static_cast<Args>((instruction & arg_masks[iota]) >> arg_shifts[iota])...);
+            return +[](Visitor& v, opcode_type instruction) -> CallRetT {
+                return Call<fn, arg_masks, arg_shifts>(v, instruction, std::make_index_sequence<sizeof...(Args)>());
             };
         }
     };
 
     template<typename Visitor, typename... Args, typename CallRetT>
     struct VisitorCaller<CallRetT (Visitor::*)(Args...) const> {
-        template<size_t... iota>
-        static auto Make(std::integer_sequence<size_t, iota...>,
-                         CallRetT (Visitor::*const fn)(Args...) const,
-                         const std::array<opcode_type, sizeof...(iota)> arg_masks,
-                         const std::array<size_t, sizeof...(iota)> arg_shifts) {
+        template<CallRetT (Visitor::*fn)(Args...) const, auto arg_masks, auto arg_shifts, size_t... iota>
+        static CallRetT Call(const Visitor& v, opcode_type instruction, std::integer_sequence<size_t, iota...>) {
+            (void)instruction;
+            return (v.*fn)(static_cast<Args>((instruction & arg_masks[iota]) >> arg_shifts[iota])...);
+        }
+
+        template<CallRetT (Visitor::*fn)(Args...) const, auto arg_masks, auto arg_shifts>
+        static constexpr auto Make() {
             static_assert(std::is_same_v<visitor_type, const Visitor>, "Member function is not from Matcher's Visitor");
-            return [fn, arg_masks, arg_shifts](const Visitor& v, opcode_type instruction) {
-                (void)instruction;
-                (void)arg_masks;
-                (void)arg_shifts;
-                return (v.*fn)(static_cast<Args>((instruction & arg_masks[iota]) >> arg_shifts[iota])...);
+            return +[](const Visitor& v, opcode_type instruction) -> CallRetT {
+                return Call<fn, arg_masks, arg_shifts>(v, instruction, std::make_index_sequence<sizeof...(Args)>());
             };
         }
     };
@@ -168,8 +168,9 @@ struct detail {
      * Creates a matcher that can match and parse instructions based on bitstring.
      * See also: GetMaskAndExpect and GetArgInfo for format of bitstring.
      */
-    template<auto bitstring, typename FnT>
-    static auto GetMatcher(FnT fn, const char* const name) {
+    template<auto bitstring, auto fn>
+    static constexpr auto GetMatcher(const char* const name) {
+        using FnT = decltype(fn);
         constexpr size_t args_count = mcl::parameter_count_v<FnT>;
 
         constexpr auto mask = std::get<0>(GetMaskAndExpect(bitstring));
@@ -177,14 +178,12 @@ struct detail {
         constexpr auto arg_masks = std::get<0>(GetArgInfo<args_count>(bitstring));
         constexpr auto arg_shifts = std::get<1>(GetArgInfo<args_count>(bitstring));
 
-        using Iota = std::make_index_sequence<args_count>;
-
-        const auto proxy_fn = VisitorCaller<FnT>::Make(Iota(), fn, arg_masks, arg_shifts);
+        constexpr auto proxy_fn = VisitorCaller<FnT>::template Make<fn, arg_masks, arg_shifts>();
         return MatcherT(name, mask, expect, proxy_fn);
     }
 };
 
-#define DYNARMIC_DECODER_GET_MATCHER(MatcherT, fn, name, bitstring) Decoder::detail::detail<MatcherT<V>>::template GetMatcher<bitstring>(&V::fn, name)
+#define DYNARMIC_DECODER_GET_MATCHER(MatcherT, fn, name, bitstring) Decoder::detail::detail<MatcherT<V>>::template GetMatcher<bitstring, &V::fn>(name)
 
 }  // namespace detail
 }  // namespace Dynarmic::Decoder

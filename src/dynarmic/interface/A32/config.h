@@ -299,6 +299,10 @@ struct UserConfig {
     };
     const TranslationObserver* translation_observer = nullptr;
 
+    /// When true, IsReadOnlyMemory is guaranteed to always return false, allowing
+    /// the IR pipeline to skip A32ConstantMemoryReads while keeping ConstantPropagation.
+    bool skip_constant_memory_reads = false;
+
     /// Internal use only
     bool very_verbose_debugging_output = false;
 };

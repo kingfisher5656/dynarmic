@@ -325,8 +325,8 @@ void AddressSpace::Publish(IR::LocationDescriptor start, IR::LocationDescriptor 
     }
     RegisterEntry(start, entry, block_info.flags_entry_offset);
     LinkPrelude(entry, block_info.relocations);
-    for (const auto& [target, list] : block_info.block_relocations) {
-        LinkTargetBlock(entry, target, list);
+    for (const auto& [target, link] : block_info.block_relocations) {
+        LinkTargetBlock(entry, target, {&link, 1});
     }
     // Keep the single-block path's cache maintenance local to each patch.
     // Extending the flush backwards slowed cold compilation on ARM64.

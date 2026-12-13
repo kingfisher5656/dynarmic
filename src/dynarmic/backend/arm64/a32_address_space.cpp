@@ -312,7 +312,9 @@ IR::Block A32AddressSpace::TranslateBlock(IR::LocationDescriptor descriptor, A32
         Optimization::DeadCodeElimination(ir_block);
     }
     if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
-        Optimization::A32ConstantMemoryReads(ir_block, conf.callbacks);
+        if (!conf.skip_constant_memory_reads) {
+            Optimization::A32ConstantMemoryReads(ir_block, conf.callbacks);
+        }
         Optimization::ConstantPropagation(ir_block);
         Optimization::DeadCodeElimination(ir_block);
     }

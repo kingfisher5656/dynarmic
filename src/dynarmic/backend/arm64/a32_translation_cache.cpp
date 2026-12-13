@@ -281,9 +281,7 @@ struct TranslationCache::Impl {
             info.relocations.size() > UINT16_MAX || id > UINT16_MAX ||
             static_cast<u32>(end) <= static_cast<u32>(location))
             return 0;
-        size_t links = 0;
-        for (const auto& item : info.block_relocations)
-            links += item.second.size();
+        const size_t links = info.block_relocations.size();
         if (links > UINT16_MAX)
             return 0;
         const u64 hash = HashGuestWords(fetched.base, fetched.words.data(), fetched.count);
@@ -303,12 +301,10 @@ struct TranslationCache::Impl {
             Write(p, static_cast<u16>(offset));
             Write(p, static_cast<u16>(target));
         }
-        for (const auto& [target, list] : info.block_relocations) {
-            for (const auto& [offset, kind] : list) {
-                Write(p, static_cast<u16>(offset));
-                Write(p, static_cast<u16>(kind));
-                Write(p, target.Value());
-            }
+        for (const auto& [target, link] : info.block_relocations) {
+            Write(p, static_cast<u16>(link.code_offset));
+            Write(p, static_cast<u16>(link.type));
+            Write(p, target.Value());
         }
         std::memcpy(p, bytes, h.size);
         used += h.Bytes();

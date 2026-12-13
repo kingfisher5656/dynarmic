@@ -15,7 +15,6 @@
 #include <mcl/stdint.hpp>
 #include <mcl/type_traits/is_instance_of_template.hpp>
 #include <oaknut/oaknut.hpp>
-#include <tsl/robin_set.h>
 
 #include "dynarmic/backend/arm64/stack_layout.h"
 #include "dynarmic/ir/cond.h"
@@ -137,20 +136,51 @@ private:
 };
 
 struct HostLocInfo final {
-    std::vector<const IR::Inst*> values;
+    static constexpr size_t kInlineValues = 4;
+    std::array<const IR::Inst*, kInlineValues> inline_values{};
+    u8 inline_count = 0;
+    std::vector<const IR::Inst*> overflow_values;
     size_t locked = 0;
     bool realized = false;
     size_t uses_this_inst = 0;
     size_t accumulated_uses = 0;
     size_t expected_uses = 0;
 
+    bool Empty() const { return inline_count == 0; }
+    void PushValue(const IR::Inst* v) {
+        if (inline_count < kInlineValues) {
+            inline_values[inline_count++] = v;
+        } else {
+            overflow_values.push_back(v);
+        }
+    }
+    template<typename Fn>
+    void ForEachValue(Fn&& fn) const {
+        for (u8 i = 0; i < inline_count; ++i) {
+            fn(inline_values[i]);
+        }
+        for (const IR::Inst* v : overflow_values) {
+            fn(v);
+        }
+    }
+    void ClearValues() {
+        ForEachValue([](const IR::Inst* v) { v->SetRALoc(IR::Inst::kInvalidRALoc); });
+        inline_count = 0;
+        if (!overflow_values.empty()) {
+            overflow_values.clear();
+        }
+    }
+    void AssignRALoc(u8 tag) const {
+        ForEachValue([tag](const IR::Inst* v) { v->SetRALoc(tag); });
+    }
+
     bool Contains(const IR::Inst*) const;
     void SetupScratchLocation();
-    void SetupLocation(const IR::Inst*);
+    void SetupLocation(const IR::Inst*, u8 tag);
     bool IsCompletelyEmpty() const;
     bool MaybeAllocatable() const;
     bool IsOneRemainingUse() const;
-    void UpdateUses();
+    bool UpdateUses();
 };
 
 class RegAlloc final {
@@ -338,6 +368,117 @@ private:
     void LoadCopyInto(const IR::Value& value, oaknut::XReg reg);
     void LoadCopyInto(const IR::Value& value, oaknut::QReg reg);
 
+    static u8 EncodeLoc(HostLoc loc) {
+        switch (loc.kind) {
+        case HostLoc::Kind::Gpr:
+            return static_cast<u8>(loc.index);
+        case HostLoc::Kind::Fpr:
+            return static_cast<u8>(32 + loc.index);
+        case HostLoc::Kind::Flags:
+            return 64;
+        case HostLoc::Kind::Spill:
+            return static_cast<u8>(65 + loc.index);
+        }
+        return IR::Inst::kInvalidRALoc;
+    }
+
+    static std::optional<HostLoc> DecodeLoc(u8 tag) {
+        if (tag == IR::Inst::kInvalidRALoc) {
+            return std::nullopt;
+        }
+        if (tag < 32) {
+            return HostLoc{HostLoc::Kind::Gpr, tag};
+        }
+        if (tag < 64) {
+            return HostLoc{HostLoc::Kind::Fpr, tag - 32};
+        }
+        if (tag == 64) {
+            return HostLoc{HostLoc::Kind::Flags, 0};
+        }
+        return HostLoc{HostLoc::Kind::Spill, tag - 65};
+    }
+
+    void MarkLive(HostLoc loc) {
+        switch (loc.kind) {
+        case HostLoc::Kind::Gpr:
+            live_gprs |= (u32{1} << loc.index);
+            break;
+        case HostLoc::Kind::Fpr:
+            live_fprs |= (u32{1} << loc.index);
+            break;
+        case HostLoc::Kind::Flags:
+            live_flags = true;
+            break;
+        case HostLoc::Kind::Spill:
+            live_spills |= (u64{1} << loc.index);
+            break;
+        }
+    }
+
+    void ClearLive(HostLoc loc) {
+        switch (loc.kind) {
+        case HostLoc::Kind::Gpr:
+            live_gprs &= ~(u32{1} << loc.index);
+            break;
+        case HostLoc::Kind::Fpr:
+            live_fprs &= ~(u32{1} << loc.index);
+            break;
+        case HostLoc::Kind::Flags:
+            live_flags = false;
+            break;
+        case HostLoc::Kind::Spill:
+            live_spills &= ~(u64{1} << loc.index);
+            break;
+        }
+    }
+
+    void MarkDirty(HostLoc loc) {
+        switch (loc.kind) {
+        case HostLoc::Kind::Gpr:
+            dirty_gprs |= (u32{1} << loc.index);
+            break;
+        case HostLoc::Kind::Fpr:
+            dirty_fprs |= (u32{1} << loc.index);
+            break;
+        case HostLoc::Kind::Flags:
+            dirty_flags = true;
+            break;
+        case HostLoc::Kind::Spill:
+            dirty_spills |= (u64{1} << loc.index);
+            break;
+        }
+    }
+
+    void ClearDirty(HostLoc loc) {
+        switch (loc.kind) {
+        case HostLoc::Kind::Gpr:
+            dirty_gprs &= ~(u32{1} << loc.index);
+            break;
+        case HostLoc::Kind::Fpr:
+            dirty_fprs &= ~(u32{1} << loc.index);
+            break;
+        case HostLoc::Kind::Flags:
+            dirty_flags = false;
+            break;
+        case HostLoc::Kind::Spill:
+            dirty_spills &= ~(u64{1} << loc.index);
+            break;
+        }
+    }
+
+    void MoveLocation(HostLoc from, HostLoc to) {
+        HostLocInfo& src = ValueInfo(from);
+        HostLocInfo& dst = ValueInfo(to);
+        dst = std::exchange(src, {});
+        dst.AssignRALoc(EncodeLoc(to));
+        ClearLive(from);
+        MarkLive(to);
+        ClearDirty(from);
+        if (dst.uses_this_inst || dst.accumulated_uses == dst.expected_uses) {
+            MarkDirty(to);
+        }
+    }
+
     std::optional<HostLoc> ValueLocation(const IR::Inst* value) const;
     HostLocInfo& ValueInfo(HostLoc host_loc);
     HostLocInfo& ValueInfo(const IR::Inst* value);
@@ -351,13 +492,19 @@ private:
     std::array<HostLocInfo, 32> fprs;
     HostLocInfo flags;
     std::array<HostLocInfo, SpillCount> spills;
-    /// Slots at or above this index have never been used in this block, so the per-instruction
-    /// scans can stop here (most blocks never spill).
     size_t spills_touched = 0;
 
-    mutable u32 evict_cursor = 0;
+    u32 live_gprs = 0;
+    u32 live_fprs = 0;
+    u64 live_spills = 0;
+    bool live_flags = false;
 
-    tsl::robin_set<const IR::Inst*> defined_insts;
+    u32 dirty_gprs = 0;
+    u32 dirty_fprs = 0;
+    u64 dirty_spills = 0;
+    bool dirty_flags = false;
+
+    mutable u32 evict_cursor = 0;
 };
 
 template<typename T>

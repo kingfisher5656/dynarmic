@@ -117,7 +117,7 @@ struct EmittedBlockInfo {
     std::ptrdiff_t flags_entry_offset = 0;
     size_t size;
     std::vector<Relocation> relocations;
-    tsl::robin_map<IR::LocationDescriptor, std::vector<BlockRelocation>> block_relocations;
+    std::vector<std::pair<IR::LocationDescriptor, BlockRelocation>> block_relocations;
     tsl::robin_map<std::ptrdiff_t, FastmemPatchInfo> fastmem_patch_info;
 };
 

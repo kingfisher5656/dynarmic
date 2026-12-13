@@ -26,7 +26,7 @@ namespace Dynarmic::IR {
 constexpr size_t instructions_per_slab = 256;
 
 Block::Block(const LocationDescriptor& location)
-        : location{location}, end_location{location}, cond{Cond::AL}, instruction_alloc_pool{std::make_unique<Common::Pool>(sizeof(Inst), instructions_per_slab)} {}
+        : location{location}, end_location{location}, cond{Cond::AL}, instruction_alloc_pool{sizeof(Inst), instructions_per_slab} {}
 
 Block::~Block() = default;
 
@@ -39,7 +39,7 @@ void Block::AppendNewInst(Opcode opcode, std::initializer_list<IR::Value> args) 
 }
 
 Block::iterator Block::PrependNewInst(iterator insertion_point, Opcode opcode, std::initializer_list<Value> args) {
-    IR::Inst* inst = new (instruction_alloc_pool->Alloc()) IR::Inst(opcode);
+    IR::Inst* inst = new (instruction_alloc_pool.Alloc()) IR::Inst(opcode);
     ASSERT(args.size() == inst->NumArgs());
 
     std::for_each(args.begin(), args.end(), [&inst, index = size_t(0)](const auto& arg) mutable {

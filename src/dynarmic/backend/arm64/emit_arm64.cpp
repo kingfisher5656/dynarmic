@@ -192,16 +192,37 @@ static void EmitAddCycles(oaknut::CodeGenerator& code, EmitContext& ctx, size_t 
     }
 }
 
+void EmitDeferredMemEmit(oaknut::CodeGenerator& code, EmitContext& ctx, const DeferredMemEmit& item);
+
 EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& conf, FastmemManager& fastmem_manager) {
     if (conf.very_verbose_debugging_output) {
         std::puts(IR::DumpBlock(block).c_str());
     }
 
     EmittedBlockInfo ebi;
+    ebi.relocations.reserve(8);
+    ebi.block_relocations.reserve(4);
+
+    struct ThreadEmitScratch {
+        std::vector<oaknut::Label> labels;
+        std::vector<DeferredMemEmit> deferred_items;
+        std::vector<std::function<void()>> deferred_lambdas;
+        ThreadEmitScratch() {
+            labels.reserve(128);
+            deferred_items.reserve(64);
+        }
+    };
+    static thread_local ThreadEmitScratch scratch;
+    scratch.labels.clear();
+    scratch.deferred_items.clear();
+    scratch.deferred_lambdas.clear();
 
     FpsrManager fpsr_manager{code, conf.state_fpsr_offset, conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreFPExceptionFlags)};
     RegAlloc reg_alloc{code, fpsr_manager, GPR_ORDER, FPR_ORDER};
-    EmitContext ctx{block, reg_alloc, conf, ebi, fpsr_manager, fastmem_manager, {}, false, false, false, std::nullopt};
+    EmitContext ctx{block, reg_alloc, conf, ebi, fpsr_manager, fastmem_manager,
+                    scratch.labels, scratch.deferred_items, scratch.deferred_lambdas,
+                    {nullptr}, false, false, false, std::nullopt};
+    ctx.deferred_emits.owner = &ctx;
 
     ebi.entry_point = code.xptr<CodePtr>();
 
@@ -266,8 +287,12 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
     conf.emit_terminal(code, ctx);
     code.BRK(0);
 
-    for (const auto& deferred_emit : ctx.deferred_emits) {
-        deferred_emit();
+    for (const auto& item : ctx.deferred_items) {
+        if (item.kind == DeferredMemEmit::Kind::Lambda) {
+            ctx.deferred_lambdas[item.offset_or_lambda]();
+        } else {
+            EmitDeferredMemEmit(code, ctx, item);
+        }
     }
     code.BRK(0);
 
@@ -281,7 +306,7 @@ void EmitRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, LinkTarget li
 }
 
 void EmitBlockLinkRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, const IR::LocationDescriptor& descriptor, BlockRelocationType type) {
-    ctx.ebi.block_relocations[descriptor].emplace_back(BlockRelocation{code.xptr<CodePtr>() - ctx.ebi.entry_point, type});
+    ctx.ebi.block_relocations.emplace_back(descriptor, BlockRelocation{code.xptr<CodePtr>() - ctx.ebi.entry_point, type});
     switch (type) {
     case BlockRelocationType::Branch:
     case BlockRelocationType::BranchFlagsValid:
