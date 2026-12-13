@@ -31,6 +31,8 @@ struct Jit::Impl final {
             , conf(conf)
             , current_address_space(std::make_unique<A32AddressSpace>(conf))
             , core(conf) {
+        current_state.cp15_uro_ptr = conf.cp15_uro_ptr;
+        current_state.cp15_uprw_ptr = conf.cp15_uprw_ptr;
         current_address_space->SetHaltReason(&halt_reason);
     }
 
@@ -80,6 +82,8 @@ struct Jit::Impl final {
 
     void Reset() {
         current_state = {};
+        current_state.cp15_uro_ptr = conf.cp15_uro_ptr;
+        current_state.cp15_uprw_ptr = conf.cp15_uprw_ptr;
     }
 
     void HaltExecution(HaltReason hr) {

@@ -216,6 +216,11 @@ struct UserConfig {
 
     // Coprocessors
     std::array<std::shared_ptr<Coprocessor>, 16> coprocessors{};
+    /// Optional pointers to per-JIT CP15 TPIDRURO/TPIDRUPRW words. When a
+    /// coprocessor returns one of these pointers, AArch64 loads/stores it
+    /// indirectly via A32JitState so TLS blocks remain relocatable across JITs.
+    std::uint32_t* cp15_uro_ptr = nullptr;
+    std::uint32_t* cp15_uprw_ptr = nullptr;
 
     /// When set to true, UserCallbacks::InstructionSynchronizationBarrierRaised will be
     /// called when an ISB instruction is executed.

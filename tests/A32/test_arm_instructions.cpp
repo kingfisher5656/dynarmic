@@ -889,11 +889,11 @@ TEST_CASE("arm: translation observer distinguishes compiles, replay and disabled
     REQUIRE(env.Run(worker, 32) == 32);
     REQUIRE(last_id == 2);
     REQUIRE(installed == 32);
-    REQUIRE(groups == 2);
+    REQUIRE(groups == 1);
     enabled = false;
     worker.ClearCache();
     REQUIRE(env.Run(worker, 32) == 32);
-    REQUIRE(groups == 2);
+    REQUIRE(groups == 1);
     REQUIRE(compiled == 32);
 }
 
@@ -911,9 +911,9 @@ TEST_CASE("arm: bounded linked replay, exact invalidation and snapshot restore",
     REQUIRE(jit.Regs()[15] == 8);
     const auto first = cfg.translation_cache->Inspect();
     REQUIRE(first.batches == 1);
-    REQUIRE(first.disk_hits == 16);
-    REQUIRE(first.ahead == 15);
-    REQUIRE(env.reads == 16);
+    REQUIRE(first.disk_hits == 32);
+    REQUIRE(first.ahead == 31);
+    REQUIRE(env.reads == 32);
 
     // The block at 24 has been installed but has never executed. Unlink
     // its predecessor, recompile the changed block, and link to its successor.
@@ -923,37 +923,37 @@ TEST_CASE("arm: bounded linked replay, exact invalidation and snapshot restore",
     const auto next = cfg.translation_cache->Inspect();
     REQUIRE(next.rejected == 1);
     REQUIRE(next.disk_hits == 32);
-    REQUIRE(next.batches == 2);
+    REQUIRE(next.batches == 1);
     env.code_mem[6] = 0xe2800001;
     jit.ClearCache();
     REQUIRE(env.Run(jit, 32) == 32);
     REQUIRE(cfg.translation_cache->Inspect().disk_hits == 64);
 }
 
-TEST_CASE("arm: replay stops at page, permission, changed code and step boundaries", "[A32][templates][batch]") {
+TEST_CASE("arm: replay crosses RX page boundary and stops at permission, changed code and step boundaries", "[A32][templates][batch]") {
     ChainEnv env{4, 1020};
     auto cfg = RecordChain(env, 4, 4080);
     cfg.processor_id = 2;
     const auto inspect = [&] { return cfg.translation_cache->Inspect(); };
     A32::Jit jit{cfg};
     REQUIRE(env.Run(jit, 1, 4080) == 1);
-    REQUIRE(inspect().shared_hits == 2);  // 4096 is a new page
-    REQUIRE(env.reads == 2);
+    REQUIRE(inspect().shared_hits == 4);  // crosses into 4096 RX page
+    REQUIRE(env.reads == 4);
     env.read_limit = 4088;
     jit.ClearCache();
     REQUIRE(env.Run(jit, 1, 4080) == 1);
-    REQUIRE(inspect().shared_hits == 3);
+    REQUIRE(inspect().shared_hits == 5);
     env.read_limit = 0;  // demand-only fallback
     jit.ClearCache();
     REQUIRE(env.Run(jit, 2, 4080) == 2);
-    REQUIRE(inspect().shared_hits == 5);
+    REQUIRE(inspect().shared_hits == 7);
     REQUIRE(inspect().batches == 1);
     env.read_limit = UINT32_MAX;
     env.code_mem[1022] = 0xe2800003;
     jit.ClearCache();
     REQUIRE(env.Run(jit, 2, 4080) == 4);
     REQUIRE(inspect().rejected == 1);
-    REQUIRE(inspect().ahead == 1);
+    REQUIRE(inspect().ahead == 3);
     env.reads = 0;
     for (int i = 0; i < 2; ++i) {
         jit.ClearCache();
@@ -1013,7 +1013,7 @@ TEST_CASE("arm: replay stays clear of the growth reserve", "[A32][templates][bat
 
 TEST_CASE("arm: a large template installs on its own", "[A32][templates][batch]") {
     ChainEnv env{0};
-    env.code_mem.assign(40, 0xeca00a20);  // VSTMIA r0!, {s0-s31}
+    env.code_mem.assign(100, 0xeca00a20);  // VSTMIA r0!, {s0-s31} (~40 KiB, >32 KiB batch limit, <64 KiB max)
     env.code_mem.insert(env.code_mem.end(), {0xeaffffff, 0xe2800001, 0xeaffffff});
     auto cfg = GetUserConfig(&env);
     cfg.code_cache_size = 4 << 20;
@@ -1022,13 +1022,13 @@ TEST_CASE("arm: a large template installs on its own", "[A32][templates][batch]"
         A32::Jit jit{cfg};
         jit.SetCpsr(0x1d0);
         jit.Regs()[0] = 0x10000;
-        env.ticks_left = 43;
+        env.ticks_left = 103;
         jit.Run();
-        REQUIRE(jit.Regs()[0] == 0x10000 + 40 * 128 + 1);
+        REQUIRE(jit.Regs()[0] == 0x10000 + 100 * 128 + 1);
     }
     const auto result = cfg.translation_cache->Inspect();
     REQUIRE(result.blocks == 2);
-    REQUIRE(result.bytes > 8192);
+    REQUIRE(result.bytes > 32768);
     REQUIRE(result.local_hits == 2);
     REQUIRE(result.ahead == 0);
 }
@@ -1057,7 +1057,7 @@ TEST_CASE("arm: private batch links survive concurrent worker clears", "[A32][te
     for (auto n : passed)
         REQUIRE(n == 50);
     REQUIRE(cfg.translation_cache->Inspect().shared_hits == 6400);
-    REQUIRE(cfg.translation_cache->Inspect().batches == 400);
+    REQUIRE(cfg.translation_cache->Inspect().batches == 200);
 }
 
 TEST_CASE("arm: compact cache preserves long ARM and Thumb blocks", "[A32][compact]") {

@@ -188,6 +188,8 @@ struct EmitConfig {
 
     // A32 specific
     std::array<std::shared_ptr<A32::Coprocessor>, 16> coprocessors{};
+    u32* cp15_uro_ptr = nullptr;
+    u32* cp15_uprw_ptr = nullptr;
 
     // Debugging
     bool very_verbose_debugging_output;

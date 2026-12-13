@@ -411,6 +411,7 @@ void A32AddressSpace::EmitPrelude() {
     prelude_info.get_ticks_remaining = EmitCallTrampoline<&A32::UserCallbacks::GetTicksRemaining>(code, conf.callbacks);
 
     oaknut::Label return_from_run_code, l_return_to_dispatcher, l_inline_reservations;
+    oaknut::Label l_page_table, l_fastmem;
 
     prelude_info.run_code = code.xptr<PreludeInfo::RunCodeFuncType>();
     {
@@ -420,12 +421,10 @@ void A32AddressSpace::EmitPrelude() {
         code.MOV(Xstate, X1);
         code.MOV(Xhalt, X2);
         if (conf.page_table) {
-            code.MOV(Xpagetable, mcl::bit_cast<u64>(conf.page_table));
+            code.LDR(Xpagetable, l_page_table);
         }
-        if (conf.fastmem_pointer) {
-            code.MOV(Xfastmem, *conf.fastmem_pointer);
-        } else if (conf.write_page_table) {
-            code.MOV(Xfastmem, mcl::bit_cast<u64>(conf.write_page_table));
+        if (conf.fastmem_pointer || conf.write_page_table) {
+            code.LDR(Xfastmem, l_fastmem);
         }
 
         if (conf.HasOptimization(OptimizationFlag::ReturnStackBuffer)) {
@@ -472,12 +471,10 @@ void A32AddressSpace::EmitPrelude() {
         code.MOV(Xstate, X1);
         code.MOV(Xhalt, X2);
         if (conf.page_table) {
-            code.MOV(Xpagetable, mcl::bit_cast<u64>(conf.page_table));
+            code.LDR(Xpagetable, l_page_table);
         }
-        if (conf.fastmem_pointer) {
-            code.MOV(Xfastmem, *conf.fastmem_pointer);
-        } else if (conf.write_page_table) {
-            code.MOV(Xfastmem, mcl::bit_cast<u64>(conf.write_page_table));
+        if (conf.fastmem_pointer || conf.write_page_table) {
+            code.LDR(Xfastmem, l_fastmem);
         }
 
         if (conf.HasOptimization(OptimizationFlag::ReturnStackBuffer)) {
@@ -605,6 +602,10 @@ void A32AddressSpace::EmitPrelude() {
     code.dx(mcl::bit_cast<u64>(prelude_info.return_to_dispatcher));
     code.l(l_inline_reservations);
     code.dx(mcl::bit_cast<u64>(inline_exclusive_context.reservations));
+    code.l(l_page_table);
+    code.dx(mcl::bit_cast<u64>(conf.page_table));
+    code.l(l_fastmem);
+    code.dx(conf.fastmem_pointer ? *conf.fastmem_pointer : mcl::bit_cast<u64>(conf.write_page_table));
 
     prelude_info.end_of_prelude = code.xptr<CodePtr>() - reinterpret_cast<CodePtr>(Chunk0Xptr());
     if (slab) {
@@ -674,6 +675,8 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
         .host_flag_forwarding = conf.HasOptimization(OptimizationFlag::HostFlagForwarding),
 
         .coprocessors = conf.coprocessors,
+        .cp15_uro_ptr = conf.cp15_uro_ptr,
+        .cp15_uprw_ptr = conf.cp15_uprw_ptr,
 
         .very_verbose_debugging_output = conf.very_verbose_debugging_output,
     };

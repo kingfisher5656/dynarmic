@@ -6,7 +6,11 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <utility>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 #include "dynarmic/backend/arm64/a32_address_space.h"
 #include "dynarmic/backend/arm64/host_features.h"
@@ -22,13 +26,37 @@ using namespace Backend::Arm64;
 using Options = std::array<u32, 18>;
 
 Options CodeOptions(const A32::UserConfig& c) {
-    return {2, static_cast<u32>(c.arch_version), static_cast<u32>(c.optimizations),
+    return {3, static_cast<u32>(c.arch_version), static_cast<u32>(c.optimizations),
             c.unsafe_optimizations, c.page_table != nullptr, c.write_page_table != nullptr,
             c.absolute_offset_page_table, static_cast<u32>(c.page_table_pointer_mask_bits),
             c.detect_misaligned_access_via_page_table, c.only_detect_misalignment_via_page_table_on_page_boundary,
             c.global_monitor != nullptr, c.hook_isb, c.hook_hint_instructions, c.define_unpredictable_behaviour,
             c.wall_clock_cntpct, c.check_halt_on_memory_access, c.enable_cycle_counting,
-            u32(c.always_little_endian) | (u32(GetHostFeatures().lse) << 1)};
+            u32(c.always_little_endian) | (u32(GetHostFeatures().lse) << 1) |
+            (u32(c.cp15_uro_ptr != nullptr) << 2) | (u32(c.cp15_uprw_ptr != nullptr) << 3)};
+}
+
+// Fast 64-bit avalanche hash for fetched guest instruction words. Snapshots
+// are independently HMAC-SHA256 authenticated by the launcher's Keychain key;
+// this hash detects guest memory changes/overlays without storing raw words.
+inline u64 MixWord(u64 h, u64 v) {
+    h ^= v + 0x9e3779b97f4a7c15ULL;
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+    return h ^ (h >> 31);
+}
+
+inline u64 HashGuestWords(u32 base, const u32* words, size_t count) {
+    u64 h = MixWord(static_cast<u64>(base) | (static_cast<u64>(count) << 32), 0x517cc1b727220a95ULL);
+    size_t i = 0;
+    for (; i + 1 < count; i += 2) {
+        const u64 pair = static_cast<u64>(words[i]) | (static_cast<u64>(words[i + 1]) << 32);
+        h = MixWord(h, pair);
+    }
+    if (i < count) {
+        h = MixWord(h, words[i]);
+    }
+    return h;
 }
 
 // Record the actual fetch stream, including decoder lookahead, permission
@@ -71,10 +99,11 @@ struct Fetches final : A32::TranslateCallbacks {
 };
 
 // All wire fields are fixed width and have no padding. Record layout:
-// header, fetched words, prelude fixups, block fixups, unlinked instructions.
+// header (includes 64-bit guest code hash), prelude fixups, block fixups, unlinked instructions.
 struct Header {
     u64 location;
     u64 end;
+    u64 code_hash;
     u32 size;
     u16 flags;
     u16 follows;  // The preceding record was this JIT's previous compilation.
@@ -83,10 +112,10 @@ struct Header {
     u16 links;
     u16 processor;
 
-    size_t Metadata() const { return sizeof(Header) + 4u * words + 4u * calls + 12u * links; }
+    size_t Metadata() const { return sizeof(Header) + 4u * calls + 12u * links; }
     size_t Bytes() const { return Metadata() + size; }
 };
-static_assert(sizeof(Header) == 32);
+static_assert(sizeof(Header) == 40);
 
 template<class T>
 T Read(const std::byte*& src) {
@@ -106,15 +135,15 @@ void Write(std::byte*& dst, T value) {
 // Keep views into the immutable prefix, never pointers into the mutable index.
 struct Record {
     Header h;
-    const std::byte* words;
+    const std::byte* payload;
     CodePtr entry;
 
     void Load(const std::byte* p) {
         h = Read<Header>(p);
-        words = p;
+        payload = p;
     }
 
-    const std::byte* Calls() const { return words + 4u * h.words; }
+    const std::byte* Calls() const { return payload; }
     const std::byte* Links() const { return Calls() + 4u * h.calls; }
     const std::byte* Code() const { return Links() + 12u * h.links; }
     const std::byte* Next() const { return Code() + h.size; }
@@ -140,16 +169,18 @@ struct Record {
             !A32::LocationDescriptor{IR::LocationDescriptor{h.location}}.SingleStepping()) {
             std::array<u32, Fetches::limit> current;
             if (source.MemoryReadCodeForReplay(base, current.data(), h.words))
-                return std::memcmp(current.data(), words, bytes) == 0 ? Match::Batch : Match::Miss;
+                return HashGuestWords(base, current.data(), h.words) == h.code_hash ? Match::Batch : Match::Miss;
         }
         if (!demand)
             return Match::Miss;
-        auto* p = words;
+        std::array<u32, Fetches::limit> current;
         for (u32 i = 0; i < h.words; ++i) {
-            if (source.MemoryReadCode(base + i * 4) != Read<u32>(p))
+            const auto word = source.MemoryReadCode(base + i * 4);
+            if (!word)
                 return Match::Miss;
+            current[i] = *word;
         }
-        return Match::Scalar;
+        return HashGuestWords(base, current.data(), h.words) == h.code_hash ? Match::Scalar : Match::Miss;
     }
 };
 
@@ -160,7 +191,6 @@ bool ValidRecord(const Header& h, const std::byte* p, size_t available) {
         (h.size & 3) || (h.flags & 3) || h.flags >= h.size ||
         end <= pc || end - (pc & ~3u) > 4u * h.words || h.Bytes() > available)
         return false;
-    p += 4u * h.words;
     const auto* instructions = p + 4u * h.calls + 12u * h.links;
     for (size_t i = 0; i < h.calls + size_t(h.links); ++i) {
         const auto offset = Read<u16>(p);
@@ -190,20 +220,42 @@ namespace A32 {
 
 struct TranslationCache::Impl {
     explicit Impl(const UserConfig& config, size_t bytes)
-            : options(CodeOptions(config)), capacity(std::clamp<size_t>(bytes, sizeof(Options), 128u << 20)),
-              storage(new std::byte[capacity]) {
-        std::memcpy(storage.get(), options.data(), sizeof(options));
+            : options(CodeOptions(config)), capacity(std::clamp<size_t>(bytes, sizeof(Options), 128u << 20)) {
+#if !defined(_WIN32)
+        if (capacity >= (1u << 20)) {
+            void* mapped = mmap(nullptr, capacity, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+            if (mapped == MAP_FAILED)
+                throw std::bad_alloc{};
+            storage = static_cast<std::byte*>(mapped);
+            storage_mmap = true;
+        } else
+#endif
+        {
+            storage = new std::byte[capacity];
+        }
+        std::memcpy(storage, options.data(), sizeof(options));
+    }
+
+    ~Impl() {
+#if !defined(_WIN32)
+        if (storage_mmap) {
+            munmap(storage, capacity);
+            return;
+        }
+#endif
+        delete[] storage;
     }
 
     // The arena never moves. Readers hold the lock only while finding a
     // record. No fetch, JIT operation, signing or file IO holds this lock.
     const Options options;
     const size_t capacity;
-    const std::unique_ptr<std::byte[]> storage;
+    std::byte* storage = nullptr;
+    bool storage_mmap = false;
     std::mutex mutex;
     size_t used = sizeof(Options);
     size_t restored = 0;
-    static constexpr size_t max_blocks = 131072;
+    static constexpr size_t max_blocks = 524288;
     tsl::robin_map<u64, u32> index;
     std::atomic<size_t> disk{0}, shared{0}, local{0}, rejected{0};
     std::atomic<size_t> batches{0}, ahead{0};
@@ -219,8 +271,8 @@ struct TranslationCache::Impl {
             return nullptr;
         }
         from_disk = it->second < restored;
-        first.Load(storage.get() + it->second);
-        return storage.get() + (from_disk ? restored : used);
+        first.Load(storage + it->second);
+        return storage + (from_disk ? restored : used);
     }
 
     size_t Store(size_t last_end, const Fetches& fetched, u64 location, u64 end, size_t id, const EmittedBlockInfo& info, const std::byte* bytes) {
@@ -234,20 +286,19 @@ struct TranslationCache::Impl {
             links += item.second.size();
         if (links > UINT16_MAX)
             return 0;
-        Header h{location, end, static_cast<u32>(info.size), static_cast<u16>(info.flags_entry_offset), 0,
+        const u64 hash = HashGuestWords(fetched.base, fetched.words.data(), fetched.count);
+        Header h{location, end, hash, static_cast<u32>(info.size), static_cast<u16>(info.flags_entry_offset), 0,
                  static_cast<u16>(fetched.count), static_cast<u16>(info.relocations.size()),
                  static_cast<u16>(links), static_cast<u16>(id)};
 
         std::lock_guard lock{mutex};
         if (index.size() >= max_blocks || h.Bytes() > capacity - used || !index.emplace(location, static_cast<u32>(used)).second)
             return 0;
-        auto* p = storage.get() + used;
+        auto* p = storage + used;
         // Skip read-ahead across an uncacheable block, a hit, a clear or
         // records interleaved from other JITs, even on the same processor.
         h.follows = last_end == used;
         Write(p, h);
-        std::memcpy(p, fetched.words.data(), 4 * h.words);
-        p += 4 * h.words;
         for (const auto& [offset, target] : info.relocations) {
             Write(p, static_cast<u16>(offset));
             Write(p, static_cast<u16>(target));
@@ -272,7 +323,7 @@ TranslationCache::~TranslationCache() = default;
 
 TranslationCache::Snapshot TranslationCache::Inspect() const {
     std::lock_guard lock{impl->mutex};
-    return {impl->storage.get(), impl->used, impl->index.size(), impl->disk.load(),
+    return {impl->storage, impl->used, impl->index.size(), impl->disk.load(),
             impl->shared.load(), impl->local.load(), impl->rejected.load(),
             impl->batches.load(), impl->ahead.load()};
 }
@@ -281,13 +332,14 @@ bool TranslationCache::Restore(size_t bytes, TrustedReader read, void* context) 
     if (!read || bytes <= sizeof(Options) || bytes > impl->capacity || !impl->index.empty())
         return false;
 
-    auto* const data = impl->storage.get();
+    auto* const data = impl->storage;
     if (!read(context, data, bytes) || std::memcmp(data, impl->options.data(), sizeof(Options)) != 0) {
         std::memcpy(data, impl->options.data(), sizeof(Options));
         return false;
     }
 
     decltype(impl->index) index;
+    index.reserve(std::min<size_t>(Impl::max_blocks, bytes / 180 + 64));
     for (size_t offset = sizeof(Options); offset < bytes;) {
         if (bytes - offset < sizeof(Header) || index.size() == Impl::max_blocks)
             return false;
@@ -315,7 +367,7 @@ void A32AddressSpace::AttachTranslations() {
 CodePtr A32AddressSpace::TryReplay(IR::LocationDescriptor descriptor, bool& collect, size_t& replayed) {
     auto& cache = *conf.translation_cache->impl;
     bool from_disk = false;
-    std::array<Record, 16> records;
+    std::array<Record, 64> records;
     auto& first = records.front();
     const auto* limit = cache.Find(descriptor.Value(), first, collect, from_disk);
     if (!limit)
@@ -326,11 +378,11 @@ CodePtr A32AddressSpace::TryReplay(IR::LocationDescriptor descriptor, bool& coll
         return nullptr;
     }
 
-    // Follow observed direct edges on one code page. Avoid speculative
-    // installs in the last quarter of a cache or near the growth reserve.
+    // Follow observed direct edges across validated RX pages. Avoid speculative
+    // installs near the chunk/growth reserve.
     size_t count = 1;
     size_t bytes = first.h.size;
-    constexpr size_t max_batch_bytes = 8 * 1024;
+    constexpr size_t max_batch_bytes = 32 * 1024;
     const bool allow_ahead = match == Record::Match::Batch && (slab
         ? GetRemainingSize() >= compact_block_limit + max_batch_bytes
         : GetRemainingSize() >= std::max(compact_reserve ? compact_reserve : (size_t{2} << 20), code_cache_size / 4) + max_batch_bytes);
@@ -341,7 +393,6 @@ CodePtr A32AddressSpace::TryReplay(IR::LocationDescriptor descriptor, bool& coll
         auto& next = records[count];
         next.Load(previous.Next());
         if (!next.h.follows || next.h.processor != first.h.processor || bytes + next.h.size > max_batch_bytes ||
-            ((next.h.location ^ first.h.location) & 0xfffff000u) ||
             !previous.BranchesTo(next.h.location) || Get(IR::LocationDescriptor{next.h.location}) ||
             next.Check(*conf.callbacks, false) != Record::Match::Batch)
             break;

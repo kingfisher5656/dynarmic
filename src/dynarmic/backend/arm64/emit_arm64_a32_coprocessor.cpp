@@ -6,6 +6,7 @@
 #include <oaknut/oaknut.hpp>
 
 #include "dynarmic/backend/arm64/a32_jitstate.h"
+#include "dynarmic/backend/arm64/a32_jitstate.h"
 #include "dynarmic/backend/arm64/abi.h"
 #include "dynarmic/backend/arm64/emit_arm64.h"
 #include "dynarmic/backend/arm64/emit_context.h"
@@ -68,7 +69,6 @@ void EmitIR<IR::Opcode::A32CoprocInternalOperation>(oaknut::CodeGenerator& code,
 template<>
 void EmitIR<IR::Opcode::A32CoprocSendOneWord>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    ctx.ebi.relocatable = false;
     const auto coproc_info = inst->GetArg(0).GetCoprocInfo();
     const size_t coproc_num = coproc_info[0];
     const bool two = coproc_info[1] != 0;
@@ -79,6 +79,7 @@ void EmitIR<IR::Opcode::A32CoprocSendOneWord>(oaknut::CodeGenerator& code, EmitC
 
     std::shared_ptr<A32::Coprocessor> coproc = ctx.conf.coprocessors[coproc_num];
     if (!coproc) {
+        ctx.ebi.relocatable = false;
         EmitCoprocessorException();
         return;
     }
@@ -86,11 +87,13 @@ void EmitIR<IR::Opcode::A32CoprocSendOneWord>(oaknut::CodeGenerator& code, EmitC
     const auto action = coproc->CompileSendOneWord(two, opc1, CRn, CRm, opc2);
 
     if (std::holds_alternative<std::monostate>(action)) {
+        ctx.ebi.relocatable = false;
         EmitCoprocessorException();
         return;
     }
 
     if (const auto cb = std::get_if<A32::Coprocessor::Callback>(&action)) {
+        ctx.ebi.relocatable = false;
         CallCoprocCallback(code, ctx, *cb, nullptr, args[1]);
         return;
     }
@@ -99,6 +102,18 @@ void EmitIR<IR::Opcode::A32CoprocSendOneWord>(oaknut::CodeGenerator& code, EmitC
         auto Wvalue = ctx.reg_alloc.ReadW(args[1]);
         RegAlloc::Realize(Wvalue);
 
+        if (ctx.conf.cp15_uro_ptr && *destination_ptr == ctx.conf.cp15_uro_ptr) {
+            code.LDR(Xscratch0, Xstate, offsetof(A32JitState, cp15_uro_ptr));
+            code.STR(Wvalue, Xscratch0);
+            return;
+        }
+        if (ctx.conf.cp15_uprw_ptr && *destination_ptr == ctx.conf.cp15_uprw_ptr) {
+            code.LDR(Xscratch0, Xstate, offsetof(A32JitState, cp15_uprw_ptr));
+            code.STR(Wvalue, Xscratch0);
+            return;
+        }
+
+        ctx.ebi.relocatable = false;
         code.MOV(Xscratch0, reinterpret_cast<u64>(*destination_ptr));
         code.STR(Wvalue, Xscratch0);
 
@@ -155,7 +170,6 @@ void EmitIR<IR::Opcode::A32CoprocSendTwoWords>(oaknut::CodeGenerator& code, Emit
 
 template<>
 void EmitIR<IR::Opcode::A32CoprocGetOneWord>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
-    ctx.ebi.relocatable = false;
     const auto coproc_info = inst->GetArg(0).GetCoprocInfo();
 
     const size_t coproc_num = coproc_info[0];
@@ -167,6 +181,7 @@ void EmitIR<IR::Opcode::A32CoprocGetOneWord>(oaknut::CodeGenerator& code, EmitCo
 
     std::shared_ptr<A32::Coprocessor> coproc = ctx.conf.coprocessors[coproc_num];
     if (!coproc) {
+        ctx.ebi.relocatable = false;
         EmitCoprocessorException();
         return;
     }
@@ -174,11 +189,13 @@ void EmitIR<IR::Opcode::A32CoprocGetOneWord>(oaknut::CodeGenerator& code, EmitCo
     const auto action = coproc->CompileGetOneWord(two, opc1, CRn, CRm, opc2);
 
     if (std::holds_alternative<std::monostate>(action)) {
+        ctx.ebi.relocatable = false;
         EmitCoprocessorException();
         return;
     }
 
     if (const auto cb = std::get_if<A32::Coprocessor::Callback>(&action)) {
+        ctx.ebi.relocatable = false;
         CallCoprocCallback(code, ctx, *cb, inst);
         return;
     }
@@ -187,6 +204,18 @@ void EmitIR<IR::Opcode::A32CoprocGetOneWord>(oaknut::CodeGenerator& code, EmitCo
         auto Wvalue = ctx.reg_alloc.WriteW(inst);
         RegAlloc::Realize(Wvalue);
 
+        if (ctx.conf.cp15_uro_ptr && *source_ptr == ctx.conf.cp15_uro_ptr) {
+            code.LDR(Xscratch0, Xstate, offsetof(A32JitState, cp15_uro_ptr));
+            code.LDR(Wvalue, Xscratch0);
+            return;
+        }
+        if (ctx.conf.cp15_uprw_ptr && *source_ptr == ctx.conf.cp15_uprw_ptr) {
+            code.LDR(Xscratch0, Xstate, offsetof(A32JitState, cp15_uprw_ptr));
+            code.LDR(Wvalue, Xscratch0);
+            return;
+        }
+
+        ctx.ebi.relocatable = false;
         code.MOV(Xscratch0, reinterpret_cast<u64>(*source_ptr));
         code.LDR(Wvalue, Xscratch0);
 

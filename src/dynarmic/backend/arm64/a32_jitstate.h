@@ -38,6 +38,9 @@ struct A32JitState {
     u64 exclusive_version = 0;  // its ExclusiveMonitor::InlineReservationTable() word, unlocked
     u64 exclusive_next_version = 0;  // the next table word's, if a misaligned access spanned two (slow paths only)
 
+    u32* cp15_uro_ptr = nullptr;
+    u32* cp15_uprw_ptr = nullptr;
+
     u32 Cpsr() const;
     void SetCpsr(u32 cpsr);
 
