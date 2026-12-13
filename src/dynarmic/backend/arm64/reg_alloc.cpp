@@ -146,7 +146,7 @@ RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst) {
         ret[i].value = arg;
         if (!arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
             const auto loc = ValueLocation(arg.GetInst());
-            DEBUG_ASSERT_MSG(loc, "argument must already been defined");
+            ASSERT_MSG(loc, "argument must already been defined");
             ValueInfo(*loc).uses_this_inst++;
             MarkDirty(*loc);
         }
@@ -213,7 +213,7 @@ void RegAlloc::DefineAsExisting(IR::Inst* inst, Argument& arg) {
     }
 
     const auto loc = ValueLocation(arg.value.GetInst());
-    DEBUG_ASSERT(loc);
+    ASSERT(loc);
     auto& info = ValueInfo(*loc);
     info.PushValue(inst);
     inst->SetRALoc(EncodeLoc(*loc));
@@ -273,7 +273,8 @@ void RegAlloc::UpdateAllUses() {
 }
 
 void RegAlloc::AssertAllUnlocked() const {
-#ifndef NDEBUG  // runs after every IR instruction
+    ASSERT(total_locked == 0 && realized_gprs == 0 && realized_fprs == 0 && !realized_flags);
+#ifndef NDEBUG  // full scan in debug builds
     const auto is_unlocked = [](const auto& i) { return !i.locked && !i.realized; };
     ASSERT(std::all_of(gprs.begin(), gprs.end(), is_unlocked));
     ASSERT(std::all_of(fprs.begin(), fprs.end(), is_unlocked));
@@ -333,6 +334,7 @@ int RegAlloc::GenerateImmediate(const IR::Value& value) {
         const int new_location_index = AllocateRegister(gprs, gpr_order);
         SpillGpr(new_location_index);
         gprs[new_location_index].SetupScratchLocation();
+        MarkRealized(HostLoc{HostLoc::Kind::Gpr, new_location_index});
 
         code.MOV(oaknut::XReg{new_location_index}, value.GetImmediateAsU64());
 
@@ -341,6 +343,7 @@ int RegAlloc::GenerateImmediate(const IR::Value& value) {
         const int new_location_index = AllocateRegister(fprs, fpr_order);
         SpillFpr(new_location_index);
         fprs[new_location_index].SetupScratchLocation();
+        MarkRealized(HostLoc{HostLoc::Kind::Fpr, new_location_index});
 
         code.MOV(Xscratch0, value.GetImmediateAsU64());
         code.FMOV(oaknut::DReg{new_location_index}, Xscratch0);
@@ -349,6 +352,7 @@ int RegAlloc::GenerateImmediate(const IR::Value& value) {
     } else if constexpr (kind == HostLoc::Kind::Flags) {
         SpillFlags();
         flags.SetupScratchLocation();
+        MarkRealized(HostLoc{HostLoc::Kind::Flags, 0});
 
         code.MOV(Xscratch0, value.GetImmediateAsU64());
         code.MSR(oaknut::SystemReg::NZCV, Xscratch0);
@@ -369,7 +373,7 @@ int RegAlloc::RealizeReadImpl(const IR::Value& value) {
     ASSERT(current_location);
 
     if (current_location->kind == required_kind) {
-        ValueInfo(*current_location).realized = true;
+        SetRealized(*current_location);
         return current_location->index;
     }
 
@@ -397,7 +401,7 @@ int RegAlloc::RealizeReadImpl(const IR::Value& value) {
         }
 
         MoveLocation(*current_location, HostLoc{HostLoc::Kind::Gpr, new_location_index});
-        gprs[new_location_index].realized = true;
+        SetRealized(HostLoc{HostLoc::Kind::Gpr, new_location_index});
         return new_location_index;
     } else if constexpr (required_kind == HostLoc::Kind::Fpr) {
         const int new_location_index = AllocateRegister(fprs, fpr_order);
@@ -419,7 +423,7 @@ int RegAlloc::RealizeReadImpl(const IR::Value& value) {
         }
 
         MoveLocation(*current_location, HostLoc{HostLoc::Kind::Fpr, new_location_index});
-        fprs[new_location_index].realized = true;
+        SetRealized(HostLoc{HostLoc::Kind::Fpr, new_location_index});
         return new_location_index;
     } else if constexpr (required_kind == HostLoc::Kind::Flags) {
         ASSERT_FALSE("A simple read from flags is likely a logic error.");
@@ -439,6 +443,7 @@ int RegAlloc::RealizeWriteImpl(const IR::Inst* value) {
         SpillGpr(new_location_index);
         const HostLoc loc{HostLoc::Kind::Gpr, new_location_index};
         gprs[new_location_index].SetupLocation(value, EncodeLoc(loc));
+        MarkRealized(loc);
         MarkLive(loc);
         if (value->UseCount() == 0) {
             MarkDirty(loc);
@@ -449,6 +454,7 @@ int RegAlloc::RealizeWriteImpl(const IR::Inst* value) {
         SpillFpr(new_location_index);
         const HostLoc loc{HostLoc::Kind::Fpr, new_location_index};
         fprs[new_location_index].SetupLocation(value, EncodeLoc(loc));
+        MarkRealized(loc);
         MarkLive(loc);
         if (value->UseCount() == 0) {
             MarkDirty(loc);
@@ -458,6 +464,7 @@ int RegAlloc::RealizeWriteImpl(const IR::Inst* value) {
         SpillFlags();
         const HostLoc loc{HostLoc::Kind::Flags, 0};
         flags.SetupLocation(value, EncodeLoc(loc));
+        MarkRealized(loc);
         MarkLive(loc);
         if (value->UseCount() == 0) {
             MarkDirty(loc);
@@ -543,7 +550,7 @@ void RegAlloc::ReadWriteFlags(Argument& read, IR::Inst* write) {
     }
 
     auto current_location = ValueLocation(read.value.GetInst());
-    DEBUG_ASSERT(current_location);
+    ASSERT(current_location);
 
     if (current_location->kind == HostLoc::Kind::Flags) {
         if (!flags.IsOneRemainingUse()) {
@@ -562,10 +569,12 @@ void RegAlloc::ReadWriteFlags(Argument& read, IR::Inst* write) {
             // being picked (and overwritten by the MRS).
             HostLocInfo& read_info = ValueInfo(read.value.GetInst());
             read_info.locked++;
+            total_locked++;
             SpillFlags();
             read_info.locked--;
+            total_locked--;
             current_location = ValueLocation(read.value.GetInst());
-            DEBUG_ASSERT(current_location);
+            ASSERT(current_location);
         }
         if (current_location->kind == HostLoc::Kind::Gpr) {
             code.MSR(oaknut::SystemReg::NZCV, oaknut::XReg{current_location->index});
@@ -592,10 +601,11 @@ RegAlloc::ScratchGpr::ScratchGpr(RegAlloc& reg_alloc)
         : reg_alloc{reg_alloc}, index{reg_alloc.AllocateRegister(reg_alloc.gprs, reg_alloc.gpr_order)} {
     reg_alloc.SpillGpr(index);
     reg_alloc.gprs[index].SetupScratchLocation();
+    reg_alloc.MarkRealized(HostLoc{HostLoc::Kind::Gpr, index});
 }
 
 RegAlloc::ScratchGpr::~ScratchGpr() {
-    reg_alloc.gprs[index].realized = false;
+    reg_alloc.ClearRealized(HostLoc{HostLoc::Kind::Gpr, index});
 }
 
 void RegAlloc::SpillFlags() {

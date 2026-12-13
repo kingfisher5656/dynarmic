@@ -74,6 +74,15 @@ struct Jit::Impl final {
         HaltExecution(HaltReason::CacheInvalidation);
     }
 
+    void ClearCacheNow() {
+        ASSERT(!jit_interface->is_executing);
+        std::unique_lock lock{invalidation_mutex};
+        current_address_space->ClearCache();
+        invalidate_entire_cache = false;
+        invalid_cache_ranges.clear();
+        ClearHalt(HaltReason::CacheInvalidation);
+    }
+
     void InvalidateCacheRange(std::uint32_t start_address, std::size_t length) {
         std::unique_lock lock{invalidation_mutex};
         invalid_cache_ranges.add(boost::icl::discrete_interval<u32>::closed(start_address, static_cast<u32>(start_address + length - 1)));
@@ -177,8 +186,25 @@ private:
             if (n <= 64 || (n & (n - 1)) == 0) {
                 static const auto start = std::chrono::steady_clock::now();
                 const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-                std::fprintf(stderr, "dynarmic: code cache (%g MiB) nearly full, cleared between runs (#%u, %.1f s after the first)\n",
-                             double(conf.code_cache_size) / (1 << 20), n, t);
+                if (conf.code_slab) {
+                    const auto s = conf.code_slab->GetStats();
+                    const auto cause = current_address_space->LastClearCause();
+                    const char* cause_name = cause == AddressSpace::ClearCause::SlabPerJitCap ? "per-jit-cap"
+                        : cause == AddressSpace::ClearCause::SlabExhausted                    ? "slab-exhausted"
+                                                                                              : "full";
+                    std::fprintf(stderr,
+                                 "dynarmic: slab code cache id=%zu cleared between runs (%s, #%u, %.1f s; "
+                                 "jit=%.1f/%.1f MiB in %zu/%zu chunks; slab free=%zu/%zu peak=%zu)\n",
+                                 conf.processor_id, cause_name, n, t,
+                                 double(current_address_space->TotalUsedBytes()) / (1 << 20),
+                                 double(current_address_space->TotalCapacityBytes()) / (1 << 20),
+                                 current_address_space->OwnedChunkCount(),
+                                 current_address_space->MaxChunkCount(),
+                                 s.free_chunks, s.total_chunks, s.peak_used_chunks);
+                } else {
+                    std::fprintf(stderr, "dynarmic: code cache (%g MiB) nearly full, cleared between runs (#%u, %.1f s after the first)\n",
+                                 double(conf.code_cache_size) / (1 << 20), n, t);
+                }
             }
             current_address_space->ClearCache();
             invalidate_entire_cache = false;
@@ -236,6 +262,10 @@ HaltReason Jit::Step() {
 
 void Jit::ClearCache() {
     impl->ClearCache();
+}
+
+void Jit::ClearCacheNow() {
+    impl->ClearCacheNow();
 }
 
 void Jit::InvalidateCacheRange(std::uint32_t start_address, std::size_t length) {

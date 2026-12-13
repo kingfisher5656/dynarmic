@@ -346,18 +346,25 @@ CodePtr A32AddressSpace::CompileChecked(IR::LocationDescriptor descriptor, size_
         return CompileBlock(descriptor, replayed, 0, translated_instructions);
 
     u32 max_instructions = compact_max_instructions;
+    bool rolled_chunk = false;
     for (;;) {
         translated_instructions = 0;
         try {
             return CompileBlock(descriptor, replayed, max_instructions, translated_instructions);
         } catch (const oaknut::CodeGenerator::BufferFull&) {
             // An unusually dense block reached the write bound before publishing
-            // any links, metadata or template. Rewind the code buffer and retry
-            // with a strictly smaller instruction cap so long branchless blocks
-            // still compile in O(N) time instead of falling back to single-step.
+            // any links, metadata or template. Rewind the code buffer first.
             code.set_write_end(nullptr);
             code.set_xptr(emit_start_xptr);
             ProtectCodeMemory();
+            // In slab mode, if emission failed only because we were near the
+            // end of the current chunk (< compact_block_limit remaining),
+            // roll over to a fresh chunk once and retry with the same cap so
+            // normal blocks are not artificially split.
+            if (slab && !rolled_chunk && emit_write_limit < compact_block_limit && TryAllocateNewChunk()) {
+                rolled_chunk = true;
+                continue;
+            }
             if (max_instructions <= 1) {
                 throw;
             }

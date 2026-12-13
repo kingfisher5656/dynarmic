@@ -41,6 +41,12 @@ public:
     void ClearCache();
 
     /**
+     * Synchronously clears the code cache (returning any extra slab chunks
+     * immediately). Caller must ensure this JIT is quiescent (!IsExecuting()).
+     */
+    void ClearCacheNow();
+
+    /**
      * Invalidate the code cache at a range of addresses.
      * @param start_address The starting address of the range to invalidate.
      * @param length The length (in bytes) of the range to invalidate.

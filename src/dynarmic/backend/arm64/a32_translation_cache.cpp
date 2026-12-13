@@ -379,16 +379,33 @@ CodePtr A32AddressSpace::TryReplay(IR::LocationDescriptor descriptor, bool& coll
     size_t count = 1;
     size_t bytes = first.h.size;
     constexpr size_t max_batch_bytes = 32 * 1024;
-    const bool allow_ahead = match == Record::Match::Batch && (slab
-        ? GetRemainingSize() >= compact_block_limit + max_batch_bytes
-        : GetRemainingSize() >= std::max(compact_reserve ? compact_reserve : (size_t{2} << 20), code_cache_size / 4) + max_batch_bytes);
-    while (allow_ahead && count < records.size() && bytes < max_batch_bytes) {
+    if (slab && first.h.size > GetRemainingSize()) {
+        if (!TryAllocateNewChunk()) {
+            collect = false;
+            return nullptr;
+        }
+    }
+    size_t batch_byte_limit = max_batch_bytes;
+    bool allow_ahead = false;
+    if (match == Record::Match::Batch) {
+        if (slab) {
+            const size_t rem = GetRemainingSize();
+            if (rem >= slab_chunk_rollover_reserve + first.h.size) {
+                allow_ahead = true;
+                batch_byte_limit = std::min(max_batch_bytes, rem - slab_chunk_rollover_reserve);
+            }
+        } else {
+            allow_ahead = GetRemainingSize() >=
+                std::max(compact_reserve ? compact_reserve : (size_t{2} << 20), code_cache_size / 4) + max_batch_bytes;
+        }
+    }
+    while (allow_ahead && count < records.size() && bytes < batch_byte_limit) {
         const auto& previous = records[count - 1];
         if (!previous.h.links || previous.Next() >= limit)
             break;
         auto& next = records[count];
         next.Load(previous.Next());
-        if (!next.h.follows || next.h.processor != first.h.processor || bytes + next.h.size > max_batch_bytes ||
+        if (!next.h.follows || next.h.processor != first.h.processor || bytes + next.h.size > batch_byte_limit ||
             !previous.BranchesTo(next.h.location) || Get(IR::LocationDescriptor{next.h.location}) ||
             next.Check(*conf.callbacks, false) != Record::Match::Batch)
             break;

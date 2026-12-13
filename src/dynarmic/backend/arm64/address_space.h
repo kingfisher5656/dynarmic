@@ -48,10 +48,22 @@ public:
 
     virtual void ClearCache();
 
+    enum class ClearCause : u8 {
+        None,
+        SlabPerJitCap,
+        SlabExhausted,
+        NonSlabFull,
+    };
+
     /// True once the code cache is nearly full. The owner must call ClearCache
     /// between runs: clearing during a run would leave return stack buffer
     /// entries on the host stack pointing at code that is then overwritten.
     bool ClearCacheRequested() const { return clear_cache_requested; }
+    ClearCause LastClearCause() const { return last_clear_cause; }
+    size_t OwnedChunkCount() const { return chunks.size(); }
+    size_t MaxChunkCount() const { return max_chunks; }
+    size_t TotalUsedBytes() const;
+    size_t TotalCapacityBytes() const;
 
     /// Where to ask the current run to end (HaltReason::CacheInvalidation) when a clear is needed.
     void SetHaltReason(volatile u32* ptr) { halt_reason = ptr; }
@@ -113,14 +125,18 @@ protected:
     }
 
     size_t GetRemainingSize() const;
-    size_t TotalUsedBytes() const;
-    size_t TotalCapacityBytes() const;
-    bool TryAllocateNewChunk();
+    bool TryAllocateNewChunk(ClearCause* fail_cause = nullptr);
     void RequestClearIfNearlyFull();
     // Zero preserves the traditional unbounded emitter and 2 MiB reserve.
     static constexpr size_t compact_block_limit = 64 * 1024;
+    // Slab mode rolls over to a fresh 256 KiB chunk once <= 16 KiB remains
+    // (recovering ~94-97% of chunk capacity while keeping 4x margin for any
+    // single A32 instruction if no fresh chunk is available).
+    static constexpr size_t slab_chunk_rollover_reserve = 16 * 1024;
     size_t compact_reserve = 0;
+    size_t emit_write_limit = 0;
     bool clear_cache_requested = false;
+    ClearCause last_clear_cause = ClearCause::None;
     volatile u32* halt_reason = nullptr;
     u32* emit_start_xptr = nullptr;
     virtual CodePtr Compile(IR::LocationDescriptor descriptor);

@@ -55,8 +55,8 @@ template<typename... Ts>
 #define ASSERT_FALSE(...) ::mcl::detail::assert_terminate("false", __VA_ARGS__)
 
 #if defined(NDEBUG) || defined(MCL_IGNORE_ASSERTS)
-#    define DEBUG_ASSERT(expr) ASSUME(expr)
-#    define DEBUG_ASSERT_MSG(expr, ...) ASSUME(expr)
+#    define DEBUG_ASSERT(expr) ((void)0)
+#    define DEBUG_ASSERT_MSG(expr, ...) ((void)0)
 #else
 #    define DEBUG_ASSERT(expr) ASSERT(expr)
 #    define DEBUG_ASSERT_MSG(expr, ...) ASSERT_MSG(expr, __VA_ARGS__)

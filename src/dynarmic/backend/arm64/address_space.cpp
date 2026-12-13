@@ -140,6 +140,7 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
 
 void AddressSpace::ClearCache() {
     clear_cache_requested = false;
+    last_clear_cause = ClearCause::None;
     block_entries.clear();
     reverse_block_entries.clear();
     flags_entry_offsets.clear();
@@ -213,12 +214,21 @@ size_t AddressSpace::TotalCapacityBytes() const {
     return code_cache_size;
 }
 
-bool AddressSpace::TryAllocateNewChunk() {
-    if (!slab || chunks.size() >= max_chunks) {
+bool AddressSpace::TryAllocateNewChunk(ClearCause* fail_cause) {
+    if (!slab) {
+        return false;
+    }
+    if (chunks.size() >= max_chunks) {
+        if (fail_cause) {
+            *fail_cause = ClearCause::SlabPerJitCap;
+        }
         return false;
     }
     const auto ch = slab->AllocateChunk(/*is_initial=*/false);
     if (ch.index == oaknut::CodeSlab::kInvalidChunk) {
+        if (fail_cause) {
+            *fail_cause = ClearCause::SlabExhausted;
+        }
         return false;
     }
     auto& prev = chunks[current_chunk];
@@ -275,18 +285,21 @@ void AddressSpace::BeginEmit() {
     // unrelated block. RequestClearIfNearlyFull (below) has the cache cleared
     // between runs instead; this is only a last resort.
     if (slab) {
-        if (GetRemainingSize() < compact_block_limit && !TryAllocateNewChunk()) {
+        if (GetRemainingSize() < slab_chunk_rollover_reserve && !TryAllocateNewChunk()) {
             std::fprintf(stderr, "dynarmic: slab code cache full during a run; clearing now\n");
             ClearCache();
         }
-        ASSERT(GetRemainingSize() >= compact_block_limit);
+        const size_t remaining = GetRemainingSize();
+        ASSERT(remaining >= slab_chunk_rollover_reserve);
+        emit_write_limit = std::min(compact_block_limit, remaining);
         emit_start_xptr = code.xptr<u32*>();
-        code.set_write_end(code.wptr<u32*>() + compact_block_limit / sizeof(u32));
+        code.set_write_end(code.wptr<u32*>() + emit_write_limit / sizeof(u32));
     } else if (compact_reserve) {
         // Never rewind a live worker cache. Bound each new block even on
         // an empty cache so it fits after a clear and makes forward progress.
         // Cached templates are independently bounded to less than 64 KiB.
         ASSERT(GetRemainingSize() >= compact_reserve);
+        emit_write_limit = compact_block_limit;
         emit_start_xptr = code.xptr<u32*>();
         code.set_write_end(code.wptr<u32*>() + compact_block_limit / sizeof(u32));
     } else {
@@ -294,6 +307,7 @@ void AddressSpace::BeginEmit() {
             std::fprintf(stderr, "dynarmic: code cache full during a run; clearing now\n");
             ClearCache();
         }
+        emit_write_limit = 0;
         emit_start_xptr = code.xptr<u32*>();
     }
 
@@ -342,15 +356,17 @@ void AddressSpace::RequestClearIfNearlyFull() {
     if (slab) {
         chunks[current_chunk].used_bytes =
             static_cast<size_t>(code.xptr<CodePtr>() - reinterpret_cast<CodePtr>(chunks[current_chunk].xptr));
-        if (GetRemainingSize() >= compact_block_limit) {
+        if (GetRemainingSize() >= slab_chunk_rollover_reserve) {
             return;
         }
-        if (TryAllocateNewChunk()) {
+        ClearCause fail_cause = ClearCause::None;
+        if (TryAllocateNewChunk(&fail_cause)) {
             return;
         }
         if (clear_cache_requested) {
             return;
         }
+        last_clear_cause = fail_cause;
         clear_cache_requested = true;
         if (halt_reason) {
             Atomic::Or(halt_reason, static_cast<u32>(HaltReason::CacheInvalidation));
@@ -362,6 +378,7 @@ void AddressSpace::RequestClearIfNearlyFull() {
     if (clear_cache_requested || GetRemainingSize() >= reserve) {
         return;
     }
+    last_clear_cause = ClearCause::NonSlabFull;
     clear_cache_requested = true;
     // New blocks are only reached through the dispatcher, which checks this first: the run
     // ends before another block is emitted, so the reserve only has to hold one block.

@@ -153,6 +153,7 @@ public:
         std::size_t total_chunks = 0;
         std::size_t free_chunks = 0;
         std::size_t reserved_floor_chunks = 0;
+        std::size_t peak_used_chunks = 0;
     };
 
     explicit CodeSlab(std::size_t size, std::size_t reserved_floor_chunks = 0)
@@ -196,6 +197,9 @@ public:
             const unsigned bit = static_cast<unsigned>(__builtin_ctzll(bits));
             m_free_bits[word] &= ~(std::uint64_t{1} << bit);
             --m_free_chunks;
+            const std::size_t used = m_total_chunks - m_free_chunks;
+            if (used > m_peak_used_chunks)
+                m_peak_used_chunks = used;
             index = static_cast<std::uint32_t>(word * 64 + bit);
             break;
         }
@@ -228,6 +232,9 @@ public:
                         m_free_bits[j / 64] &= ~(std::uint64_t{1} << (j % 64));
                     }
                     m_free_chunks -= count;
+                    const std::size_t used = m_total_chunks - m_free_chunks;
+                    if (used > m_peak_used_chunks)
+                        m_peak_used_chunks = used;
                     Unlock();
                     return static_cast<std::uint32_t>(run_start);
                 }
@@ -263,7 +270,7 @@ public:
     Stats GetStats() const
     {
         Lock();
-        const Stats stats{m_size, m_total_chunks, m_free_chunks, m_reserved_floor_chunks};
+        const Stats stats{m_size, m_total_chunks, m_free_chunks, m_reserved_floor_chunks, m_peak_used_chunks};
         Unlock();
         return stats;
     }
@@ -311,6 +318,7 @@ private:
     const std::size_t m_total_chunks;
     std::size_t m_free_chunks;
     const std::size_t m_reserved_floor_chunks;
+    std::size_t m_peak_used_chunks = 0;
     std::array<std::uint64_t, kMaxChunks / 64> m_free_bits{};
 #if defined(__APPLE__)
     mutable os_unfair_lock m_lock = OS_UNFAIR_LOCK_INIT;

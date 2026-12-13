@@ -479,6 +479,54 @@ private:
         }
     }
 
+    void MarkRealized(HostLoc loc) {
+        switch (loc.kind) {
+        case HostLoc::Kind::Gpr:
+            realized_gprs |= (u32{1} << loc.index);
+            break;
+        case HostLoc::Kind::Fpr:
+            realized_fprs |= (u32{1} << loc.index);
+            break;
+        case HostLoc::Kind::Flags:
+            realized_flags = true;
+            break;
+        case HostLoc::Kind::Spill:
+            ASSERT_FALSE("Spill locations cannot be realized");
+        }
+    }
+
+    void SetRealized(HostLoc loc) {
+        ValueInfo(loc).realized = true;
+        MarkRealized(loc);
+    }
+
+    void ClearRealized(HostLoc loc) {
+        ValueInfo(loc).realized = false;
+        switch (loc.kind) {
+        case HostLoc::Kind::Gpr:
+            realized_gprs &= ~(u32{1} << loc.index);
+            break;
+        case HostLoc::Kind::Fpr:
+            realized_fprs &= ~(u32{1} << loc.index);
+            break;
+        case HostLoc::Kind::Flags:
+            realized_flags = false;
+            break;
+        case HostLoc::Kind::Spill:
+            break;
+        }
+    }
+
+    void LockLocation(const IR::Inst* inst) {
+        ValueInfo(inst).locked++;
+        total_locked++;
+    }
+
+    void UnlockLocation(const IR::Inst* inst) {
+        ValueInfo(inst).locked--;
+        total_locked--;
+    }
+
     std::optional<HostLoc> ValueLocation(const IR::Inst* value) const;
     HostLocInfo& ValueInfo(HostLoc host_loc);
     HostLocInfo& ValueInfo(const IR::Inst* value);
@@ -504,6 +552,11 @@ private:
     u64 dirty_spills = 0;
     bool dirty_flags = false;
 
+    u32 realized_gprs = 0;
+    u32 realized_fprs = 0;
+    bool realized_flags = false;
+    size_t total_locked = 0;
+
     mutable u32 evict_cursor = 0;
 };
 
@@ -511,17 +564,17 @@ template<typename T>
 RAReg<T>::RAReg(RegAlloc& reg_alloc, RWType rw, const IR::Value& read_value, const IR::Inst* write_value)
         : reg_alloc{reg_alloc}, rw{rw}, read_value{read_value}, write_value{write_value} {
     if (rw != RWType::Write && !read_value.IsImmediate()) {
-        reg_alloc.ValueInfo(read_value.GetInst()).locked++;
+        reg_alloc.LockLocation(read_value.GetInst());
     }
 }
 
 template<typename T>
 RAReg<T>::~RAReg() {
     if (rw != RWType::Write && !read_value.IsImmediate()) {
-        reg_alloc.ValueInfo(read_value.GetInst()).locked--;
+        reg_alloc.UnlockLocation(read_value.GetInst());
     }
     if (reg) {
-        reg_alloc.ValueInfo(HostLoc{kind, reg->index()}).realized = false;
+        reg_alloc.ClearRealized(HostLoc{kind, reg->index()});
     }
 }
 

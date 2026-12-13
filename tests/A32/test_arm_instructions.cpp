@@ -1359,7 +1359,7 @@ TEST_CASE("arm: replay checks execute permission and tolerates a full bank", "[A
 
 TEST_CASE("arm: shared slab grows seamlessly across 256 KiB chunks without clears", "[A32][slab]") {
     ArmTestEnv env;
-    for (size_t n = 0; n < 4096; ++n) {
+    for (size_t n = 0; n < 6144; ++n) {
         env.code_mem.push_back(0xe2800001);  // ADD r0, #1
         env.code_mem.push_back(0xeaffffff);  // B next
     }
@@ -1371,10 +1371,10 @@ TEST_CASE("arm: shared slab grows seamlessly across 256 KiB chunks without clear
     jit.SetCpsr(0x1d0);
     jit.Regs()[0] = 0;
     jit.Regs()[15] = 0;
-    env.ticks_left = 8192;
+    env.ticks_left = 12288;
     const auto reason = jit.Run();
     REQUIRE_FALSE(Has(reason, HaltReason::CacheInvalidation));
-    REQUIRE(jit.Regs()[0] == 4096);
+    REQUIRE(jit.Regs()[0] == 6144);
     REQUIRE(env.ticks_left == 0);
     // Must have grown across multiple 256 KiB chunks without halting.
     const auto stats = slab->GetStats();
@@ -1514,5 +1514,63 @@ TEST_CASE("arm: slab splits massive branchless ARM and Thumb blocks in linear ti
         // Linear fetch count (no quadratic BufferFull retry blowup).
         REQUIRE(env.reads <= inst_count + 16);
     }
+}
+
+TEST_CASE("arm: slab packs chunk tails (>90% capacity) and ClearCacheNow frees extra chunks", "[A32][slab][compact]") {
+    ArmTestEnv env;
+    // 5500 distinct 4-inst ARM blocks exceed one 240 KiB usable chunk (spanning >=2 chunks),
+    // while 3000 blocks (~200 KiB) fit inside chunk 0 (exceeding the old 192 KiB cutoff).
+    constexpr size_t pack_blocks = 3000;
+    constexpr size_t block_count = 5500;
+    env.code_mem.reserve(block_count * 4 + 1);
+    for (size_t i = 0; i < block_count; ++i) {
+        // ADD r0, r0, #1; ADD r1, r1, #1; ADD r2, r2, #1; B next_block (PC+8-4 = +4)
+        env.code_mem.push_back(0xe2800001);
+        env.code_mem.push_back(0xe2811001);
+        env.code_mem.push_back(0xe2822001);
+        env.code_mem.push_back(0xeaffffff);  // B +4 (next block)
+    }
+    env.code_mem.push_back(0xeafffffe);  // B .
+
+    auto slab = std::make_shared<oaknut::CodeSlab>(2 << 20, 0);
+    auto cfg = GetUserConfig(&env);
+    cfg.code_slab = slab;
+    cfg.code_slab_max_bytes = 2 << 20;
+    A32::Jit jit{cfg};
+    jit.SetCpsr(0x1d0);
+    jit.Regs()[0] = jit.Regs()[1] = jit.Regs()[2] = jit.Regs()[15] = 0;
+    env.ticks_left = pack_blocks * 4;
+    while (env.ticks_left && jit.Regs()[15] < pack_blocks * 16) {
+        jit.Run();
+    }
+    // Packed into chunk 0 past the old 192 KiB threshold without spilling yet.
+    const auto mid = slab->GetStats();
+    REQUIRE(mid.total_chunks - mid.free_chunks == 1);
+
+    env.ticks_left = (block_count - pack_blocks) * 4;
+    while (env.ticks_left && jit.Regs()[15] < block_count * 16) {
+        jit.Run();
+    }
+    REQUIRE(jit.Regs()[0] == block_count);
+    REQUIRE(jit.Regs()[1] == block_count);
+    REQUIRE(jit.Regs()[2] == block_count);
+
+    const auto before = slab->GetStats();
+    REQUIRE(before.total_chunks == 8);
+    REQUIRE(before.peak_used_chunks >= 2);
+    const size_t used_before = before.total_chunks - before.free_chunks;
+    REQUIRE(used_before >= 2);
+
+    // ClearCacheNow synchronously returns chunks[1..N-1] to the slab before next Run().
+    jit.ClearCacheNow();
+    const auto after = slab->GetStats();
+    REQUIRE(after.total_chunks - after.free_chunks == 1);
+    REQUIRE(after.peak_used_chunks == before.peak_used_chunks);
+
+    // Re-running after ClearCacheNow still works cleanly.
+    jit.Regs()[0] = jit.Regs()[1] = jit.Regs()[2] = jit.Regs()[15] = 0;
+    env.ticks_left = 16;
+    jit.Run();
+    REQUIRE(jit.Regs()[0] >= 4);
 }
 #endif
