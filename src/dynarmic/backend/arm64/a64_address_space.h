@@ -26,7 +26,7 @@ protected:
 
     void EmitPrelude();
     EmitConfig GetEmitConfig() override;
-    void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) override;
+    void RegisterNewBasicBlock(IR::LocationDescriptor start, IR::LocationDescriptor end) override;
 
     const A64::UserConfig conf;
     BlockRangeInformation<u64> block_ranges;

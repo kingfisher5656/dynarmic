@@ -8,7 +8,7 @@
 #include <atomic>
 
 #include "dynarmic/backend/arm64/address_space.h"
-#include "dynarmic/backend/block_range_information.h"
+#include "dynarmic/backend/arm64/a32_block_ranges.h"
 #include "dynarmic/interface/A32/config.h"
 #include "dynarmic/interface/exclusive_monitor.h"
 
@@ -22,20 +22,30 @@ public:
 
     IR::Block GenerateIR(IR::LocationDescriptor) const override;
 
+    void ClearCache() override;
     void InvalidateCacheRanges(const boost::icl::interval_set<u32>& ranges);
 
 protected:
     friend class A32Core;
 
     void EmitPrelude();
+    void AttachTranslations();
+    bool reuse_translations = false;
+    size_t last_record_end = 0;
+    CodePtr Compile(IR::LocationDescriptor descriptor) override;
+    CodePtr CompileChecked(IR::LocationDescriptor descriptor, size_t& replayed);
+    CodePtr CompileBlock(IR::LocationDescriptor descriptor, size_t& replayed);
+    CodePtr TryReplay(IR::LocationDescriptor descriptor, bool& collect, size_t& replayed);
+    IR::Block TranslateBlock(IR::LocationDescriptor descriptor, A32::TranslateCallbacks* callbacks, bool retry = false) const;
     EmitConfig GetEmitConfig() override;
-    void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) override;
+    void RegisterNewBasicBlock(IR::LocationDescriptor start, IR::LocationDescriptor end) override;
 
     /// OptimizationFlag::InlineExclusiveMemory is on and usable with this configuration.
     bool InlineExclusiveMemory() const;
 
     const A32::UserConfig conf;
-    BlockRangeInformation<u32> block_ranges;
+    A32BlockRanges block_ranges;
+    size_t reported_bytes = 0;
 
 public:
     /// What the inline exclusive access slow paths need (a32_address_space.cpp).

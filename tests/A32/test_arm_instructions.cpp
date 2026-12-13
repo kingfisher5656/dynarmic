@@ -3,11 +3,15 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <future>
+#include <thread>
+
 #include <catch2/catch_test_macros.hpp>
 
 #include "./testenv.h"
 #include "dynarmic/frontend/A32/a32_location_descriptor.h"
 #include "dynarmic/interface/A32/a32.h"
+#include "dynarmic/interface/A32/translation_cache.h"
 
 using namespace Dynarmic;
 
@@ -702,3 +706,631 @@ TEST_CASE("arm: tbx", "[arm][A32]") {
     REQUIRE(jit.ExtRegs()[19 * 2 + 0] == 0x05'02'01'00);
     REQUIRE(jit.ExtRegs()[19 * 2 + 1] == 0x20'1F'10'0F);
 }
+
+TEST_CASE("arm: partial invalidation of overlapping blocks across a page boundary", "[arm][A32]") {
+    ArmTestEnv env;
+    A32::UserConfig config;
+    config.callbacks = &env;
+    A32::Jit jit{config};
+    env.code_mem.resize(1026, ArmTestEnv::infinite_loop);
+    env.code_mem[1023] = 0xe3a01001;  // mov r1, #1
+    env.code_mem[1024] = 0xe3a0002a;  // mov r0, #42
+    auto run = [&](u32 pc) {
+        jit.SetCpsr(0x1d0);
+        jit.Regs()[0] = 0;
+        jit.Regs()[15] = pc;
+        env.ticks_left = 3;
+        jit.Run();
+        return jit.Regs()[0];
+    };
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        env.code_mem[1024] = 0xe3a0002a;
+        jit.ClearCache();
+        REQUIRE(run(4092) == 42);
+        REQUIRE(run(4096) == 42);
+        env.code_mem[1024] = 0xe3a00045;  // mov r0, #69
+        jit.InvalidateCacheRange(4096, 1);
+        REQUIRE(run(4096) == 69);
+        REQUIRE(run(4092) == 69);
+        env.code_mem[1024] = 0xe3a00011;
+        jit.InvalidateCacheRange(4099, 1);
+        REQUIRE(run(4092) == 17);
+        REQUIRE(run(4096) == 17);
+    }
+}
+
+TEST_CASE("arm: relink multiple branches after replacing their common target", "[arm][A32]") {
+    ArmTestEnv env;
+    A32::UserConfig config;
+    config.callbacks = &env;
+    A32::Jit jit{config};
+    env.code_mem = {
+        0xea000000,  // b 8
+        0xeaffffff,  // b 8
+        0xe3a0002a,  // mov r0, #42
+        0xeafffffe,  // b .
+    };
+    auto run = [&](u32 pc) {
+        jit.SetCpsr(0x1d0);
+        jit.Regs()[0] = 0;
+        jit.Regs()[15] = pc;
+        env.ticks_left = 3;
+        jit.Run();
+        return jit.Regs()[0];
+    };
+    REQUIRE(run(0) == 42);
+    REQUIRE(run(4) == 42);
+    for (u32 value : {69u, 17u, 90u}) {
+        env.code_mem[2] = 0xe3a00000 | value;
+        jit.InvalidateCacheRange(8, 4);
+        REQUIRE(run(4) == value);
+        REQUIRE(run(0) == value);
+    }
+}
+
+#if defined(__aarch64__)
+
+namespace {
+using Bank = A32::TranslationCache;
+bool CopyBank(void* ctx, std::byte* out, size_t bytes) {
+    std::memcpy(out, ctx, bytes);
+    return true;
+}
+}  // namespace
+
+namespace {
+struct ChainEnv final : ArmTestEnv {
+    explicit ChainEnv(size_t count = 32, size_t padding = 0) {
+        code_mem.resize(padding);
+        for (size_t i = 0; i < count; ++i) {
+            code_mem.push_back(0xe2800001);  // ADD r0, #1
+            code_mem.push_back(0xeaffffff);  // B next
+        }
+    }
+    bool MemoryReadCodeForReplay(u32 base, u32* output, size_t count) override {
+        ++reads;
+        if (base >= read_limit || base / 4 + count > code_mem.size())
+            return false;
+        std::memcpy(output, &code_mem[base / 4], count * sizeof(u32));
+        return true;
+    }
+
+    u32 Run(A32::Jit& jit, u32 blocks, u32 start = 0) {
+        jit.SetCpsr(0x1d0);
+        jit.Regs()[0] = 0;
+        jit.Regs()[15] = start;
+        ticks_left = 2 * blocks;
+        jit.Run();
+        return jit.Regs()[0];
+    }
+
+    u32 read_limit = UINT32_MAX;
+    unsigned reads = 0;
+};
+
+A32::UserConfig RecordChain(ChainEnv& env, u32 blocks, u32 start = 0) {
+    auto cfg = GetUserConfig(&env);
+    cfg.code_cache_size = 4 << 20;
+    cfg.translation_cache = std::make_shared<Bank>(cfg, 1 << 20);
+    A32::Jit seed{cfg};
+    REQUIRE(env.Run(seed, blocks, start) == blocks);
+    REQUIRE(cfg.translation_cache->Inspect().blocks == blocks);
+    return cfg;
+}
+}  // namespace
+
+TEST_CASE("arm: snapshot restoration overlaps construction only", "[A32][templates][startup]") {
+    ChainEnv env;
+    auto cfg = RecordChain(env, 32);
+    const auto source = cfg.translation_cache;
+    const auto original = source->Inspect();
+    struct Pending {
+        const std::byte* data;
+        std::promise<void> reading, proceed;
+        static bool Read(void* ctx, std::byte* dst, size_t bytes) {
+            auto& pending = *static_cast<Pending*>(ctx);
+            pending.reading.set_value();
+            pending.proceed.get_future().wait();
+            std::memcpy(dst, pending.data, bytes);
+            return true;
+        }
+    } pending{original.data, {}, {}};
+    cfg.translation_cache = std::make_shared<Bank>(cfg, 1 << 20);
+    // Deliberately park the reader during attachment, even on a single core.
+    bool loaded = false;
+    std::thread loader([&] {
+        loaded = cfg.translation_cache->Restore(original.bytes, Pending::Read, &pending);
+    });
+    pending.reading.get_future().wait();
+    A32::Jit main{cfg};
+    auto other = cfg;
+    other.processor_id = 1;
+    A32::Jit worker{other};
+    pending.proceed.set_value();
+    loader.join();
+    REQUIRE(loaded);
+    REQUIRE(env.Run(main, 32) == 32);
+    REQUIRE(env.Run(worker, 32) == 32);
+    REQUIRE(cfg.translation_cache->Inspect().disk_hits == 64);
+}
+
+TEST_CASE("arm: translation observer distinguishes compiles, replay and disabled collection", "[A32][templates][startup]") {
+    ChainEnv env;
+    auto cfg = GetUserConfig(&env);
+    cfg.code_cache_size = 4 << 20;
+    cfg.translation_cache = std::make_shared<Bank>(cfg, 65536);
+    static thread_local size_t compiled, installed, groups, last_id;
+    static thread_local bool enabled;
+    compiled = installed = groups = last_id = 0;
+    enabled = true;
+    const A32::UserConfig::TranslationObserver observer{
+        []() -> std::uint64_t { return enabled ? 17 : 0; },
+        [](std::uint64_t token, size_t processor, size_t replayed) {
+            if (token != 17)
+                return;
+            last_id = processor;
+            if (replayed) {
+                installed += replayed;
+                ++groups;
+            } else {
+                ++compiled;
+            }
+        }};
+    cfg.translation_observer = &observer;
+    A32::Jit main{cfg};
+    REQUIRE(env.Run(main, 32) == 32);
+    REQUIRE(compiled == 32);
+    REQUIRE(last_id == 0);
+    cfg.processor_id = 2;
+    A32::Jit worker{cfg};
+    REQUIRE(env.Run(worker, 32) == 32);
+    REQUIRE(last_id == 2);
+    REQUIRE(installed == 32);
+    REQUIRE(groups == 2);
+    enabled = false;
+    worker.ClearCache();
+    REQUIRE(env.Run(worker, 32) == 32);
+    REQUIRE(groups == 2);
+    REQUIRE(compiled == 32);
+}
+
+TEST_CASE("arm: bounded linked replay, exact invalidation and snapshot restore", "[A32][templates][batch]") {
+    ChainEnv env;
+    auto cfg = RecordChain(env, 32);
+    const auto original = cfg.translation_cache->Inspect();
+    std::vector<std::byte> bytes(original.data, original.data + original.bytes);
+    cfg.translation_cache = std::make_shared<Bank>(cfg, 1 << 20);
+    REQUIRE(cfg.translation_cache->Restore(bytes.size(), CopyBank, bytes.data()));
+    cfg.compact_code_cache = true;
+    cfg.code_cache_size = (3 << 20) - A32::UserConfig::compact_savings;
+    A32::Jit jit{cfg};
+    REQUIRE(env.Run(jit, 1) == 1);
+    REQUIRE(jit.Regs()[15] == 8);
+    const auto first = cfg.translation_cache->Inspect();
+    REQUIRE(first.batches == 1);
+    REQUIRE(first.disk_hits == 16);
+    REQUIRE(first.ahead == 15);
+    REQUIRE(env.reads == 16);
+
+    // The block at 24 has been installed but has never executed. Unlink
+    // its predecessor, recompile the changed block, and link to its successor.
+    env.code_mem[6] = 0xe2800005;  // ADD r0, #5
+    jit.InvalidateCacheRange(25, 1);
+    REQUIRE(env.Run(jit, 32) == 36);
+    const auto next = cfg.translation_cache->Inspect();
+    REQUIRE(next.rejected == 1);
+    REQUIRE(next.disk_hits == 32);
+    REQUIRE(next.batches == 2);
+    env.code_mem[6] = 0xe2800001;
+    jit.ClearCache();
+    REQUIRE(env.Run(jit, 32) == 32);
+    REQUIRE(cfg.translation_cache->Inspect().disk_hits == 64);
+}
+
+TEST_CASE("arm: replay stops at page, permission, changed code and step boundaries", "[A32][templates][batch]") {
+    ChainEnv env{4, 1020};
+    auto cfg = RecordChain(env, 4, 4080);
+    cfg.processor_id = 2;
+    const auto inspect = [&] { return cfg.translation_cache->Inspect(); };
+    A32::Jit jit{cfg};
+    REQUIRE(env.Run(jit, 1, 4080) == 1);
+    REQUIRE(inspect().shared_hits == 2);  // 4096 is a new page
+    REQUIRE(env.reads == 2);
+    env.read_limit = 4088;
+    jit.ClearCache();
+    REQUIRE(env.Run(jit, 1, 4080) == 1);
+    REQUIRE(inspect().shared_hits == 3);
+    env.read_limit = 0;  // demand-only fallback
+    jit.ClearCache();
+    REQUIRE(env.Run(jit, 2, 4080) == 2);
+    REQUIRE(inspect().shared_hits == 5);
+    REQUIRE(inspect().batches == 1);
+    env.read_limit = UINT32_MAX;
+    env.code_mem[1022] = 0xe2800003;
+    jit.ClearCache();
+    REQUIRE(env.Run(jit, 2, 4080) == 4);
+    REQUIRE(inspect().rejected == 1);
+    REQUIRE(inspect().ahead == 1);
+    env.reads = 0;
+    for (int i = 0; i < 2; ++i) {
+        jit.ClearCache();
+        jit.Regs()[15] = 4080;
+        env.ticks_left = 1;
+        jit.Step();
+        REQUIRE(jit.Regs()[15] == 4084);
+    }
+    REQUIRE(env.reads == 0);
+}
+
+TEST_CASE("arm: replay requires same-JIT continuity and real direct edges", "[A32][templates][batch]") {
+    ChainEnv env;
+    auto cfg = GetUserConfig(&env);
+    cfg.code_cache_size = 4 << 20;
+    cfg.translation_cache = std::make_shared<Bank>(cfg, 65536);
+    A32::Jit seed{cfg};
+    A32::Jit other{cfg};  // Even the same processor ID cannot join unrelated runs.
+    REQUIRE(env.Run(seed, 1) == 1);
+    REQUIRE(env.Run(other, 1, 8) == 1);
+    REQUIRE(env.Run(other, 1, 24) == 1);
+    other.ClearCache();
+    REQUIRE(env.Run(other, 1, 32) == 1);
+    A32::Jit replay{cfg};
+    for (u32 addr : {0u, 8u, 24u})
+        REQUIRE(env.Run(replay, 1, addr) == 1);
+    REQUIRE(cfg.translation_cache->Inspect().local_hits == 3);
+    REQUIRE(cfg.translation_cache->Inspect().batches == 0);
+}
+
+TEST_CASE("thumb: linked replay retains the Thumb descriptor", "[A32][templates][batch]") {
+    ChainEnv env{0};
+    env.code_mem.assign(8, 0xe7ff3001);  // ADDS r0, #1 then B next
+    auto cfg = GetUserConfig(&env);
+    cfg.code_cache_size = 4 << 20;
+    cfg.translation_cache = std::make_shared<Bank>(cfg, 65536);
+    for (unsigned i = 0; i < 2; ++i) {
+        A32::Jit jit{cfg};
+        jit.SetCpsr(0x1f0);
+        env.ticks_left = 16;
+        jit.Run();
+        REQUIRE(jit.Regs()[0] == 8);
+        REQUIRE(jit.Regs()[15] == 32);
+    }
+    REQUIRE(cfg.translation_cache->Inspect().ahead == 7);
+}
+
+TEST_CASE("arm: replay stays clear of the growth reserve", "[A32][templates][batch]") {
+    ChainEnv env;
+    auto cfg = RecordChain(env, 32);
+    cfg.code_cache_size = (2 << 20) + 8192;
+    A32::Jit jit{cfg};
+    REQUIRE(env.Run(jit, 1) == 1);
+    REQUIRE(cfg.translation_cache->Inspect().local_hits == 1);
+    REQUIRE(cfg.translation_cache->Inspect().ahead == 0);
+}
+
+TEST_CASE("arm: a large template installs on its own", "[A32][templates][batch]") {
+    ChainEnv env{0};
+    env.code_mem.assign(40, 0xeca00a20);  // VSTMIA r0!, {s0-s31}
+    env.code_mem.insert(env.code_mem.end(), {0xeaffffff, 0xe2800001, 0xeaffffff});
+    auto cfg = GetUserConfig(&env);
+    cfg.code_cache_size = 4 << 20;
+    cfg.translation_cache = std::make_shared<Bank>(cfg, 1 << 20);
+    for (unsigned i = 0; i < 2; ++i) {
+        A32::Jit jit{cfg};
+        jit.SetCpsr(0x1d0);
+        jit.Regs()[0] = 0x10000;
+        env.ticks_left = 43;
+        jit.Run();
+        REQUIRE(jit.Regs()[0] == 0x10000 + 40 * 128 + 1);
+    }
+    const auto result = cfg.translation_cache->Inspect();
+    REQUIRE(result.blocks == 2);
+    REQUIRE(result.bytes > 8192);
+    REQUIRE(result.local_hits == 2);
+    REQUIRE(result.ahead == 0);
+}
+
+TEST_CASE("arm: private batch links survive concurrent worker clears", "[A32][templates][batch]") {
+    ChainEnv env;
+    auto cfg = RecordChain(env, 32);
+    std::array<std::thread, 4> workers;
+    std::array<unsigned, 4> passed{};
+    for (size_t i = 0; i < workers.size(); ++i) {
+        workers[i] = std::thread([&, i] {
+            ChainEnv local;
+            auto conf = cfg;
+            conf.callbacks = &local;
+            conf.processor_id = i + 1;
+            A32::Jit jit{conf};
+            for (size_t j = 0; j < 50; ++j) {
+                jit.ClearCache();
+                if (local.Run(jit, 32) == 32)
+                    ++passed[i];
+            }
+        });
+    }
+    for (auto& thread : workers)
+        thread.join();
+    for (auto n : passed)
+        REQUIRE(n == 50);
+    REQUIRE(cfg.translation_cache->Inspect().shared_hits == 6400);
+    REQUIRE(cfg.translation_cache->Inspect().batches == 400);
+}
+
+TEST_CASE("arm: compact cache preserves long ARM and Thumb blocks", "[A32][compact]") {
+    for (bool thumb : {false, true}) {
+        ArmTestEnv env;
+        env.code_mem.assign(thumb ? 256 : 512, thumb ? 0x30013001 : 0xe2800001);  // ADD r0, #1
+        env.code_mem.push_back(thumb ? 0xe7fee7fe : 0xeafffffe);  // B .
+        auto cfg = GetUserConfig(&env);
+        cfg.compact_code_cache = true;
+        cfg.code_cache_size = (3 << 20) - A32::UserConfig::compact_savings;
+        cfg.translation_cache = std::make_shared<Bank>(cfg, 65536);
+        A32::Jit jit{cfg};
+        for (int pass = 0; pass < 2; ++pass) {
+            jit.ClearCache();
+            jit.SetCpsr(thumb ? 0x1f0 : 0x1d0);
+            jit.Regs()[0] = jit.Regs()[15] = 0;
+            env.ticks_left = 256;
+            jit.Run();
+            // As with a full cache the whole block runs before checking ticks.
+            REQUIRE(jit.Regs()[0] == 512);
+            REQUIRE(jit.Regs()[15] == (thumb ? 1024 : 2048));
+            jit.Regs()[15] = 0;
+            env.ticks_left = 1;
+            jit.Step();
+            REQUIRE(jit.Regs()[0] == 513);
+        }
+        REQUIRE(cfg.translation_cache->Inspect().local_hits >= 1);
+    }
+}
+
+TEST_CASE("arm: oversized worker emission retries before publishing", "[A32][compact]") {
+    struct Env : ArmTestEnv {
+        unsigned starts = 0;
+        std::optional<u32> MemoryReadCode(u32 address) override {
+            if (!address)
+                ++starts;
+            return ArmTestEnv::MemoryReadCode(address);
+        }
+    };
+    for (bool thumb : {false, true}) {
+        Env env;
+        env.code_mem.assign(256, thumb ? 0x0a20eca0 : 0xeca00a20);  // VSTMIA r0!, {s0-s31}
+        env.code_mem.push_back(thumb ? 0xe7fee7fe : 0xeafffffe);
+        auto cfg = GetUserConfig(&env);
+        cfg.compact_code_cache = true;
+        cfg.code_cache_size = A32::UserConfig::compact_reserve + 81920;
+        if (thumb)
+            cfg.translation_cache = std::make_shared<Bank>(cfg, 65536);
+        A32::Jit jit{cfg};
+        jit.SetCpsr(thumb ? 0x1f0 : 0x1d0);
+        jit.Regs()[0] = 0x10000;
+        for (int pass = 0; pass < 2; ++pass) {
+            jit.Regs()[15] = 0;
+            env.ticks_left = 1;
+            jit.Run();
+            REQUIRE(jit.Regs()[15] == 4);
+            REQUIRE(jit.Regs()[0] == 0x10000u + (pass + 1) * 128);
+            REQUIRE(env.starts == (thumb ? 4u : 2u));
+        }
+        if (cfg.translation_cache)
+            REQUIRE(cfg.translation_cache->Inspect().blocks == 0);
+    }
+}
+
+TEST_CASE("arm: compact worker retains the same usable cache", "[A32][compact]") {
+    ArmTestEnv env;
+    for (size_t n = 0; n < 4096; ++n) {
+        env.code_mem.push_back(0xe2800001);  // ADD r0, #1
+        env.code_mem.push_back(0xeaffffff);  // B next
+    }
+    auto cfg = GetUserConfig(&env);
+    cfg.code_cache_size = (2 << 20) + 81920;
+    const auto run = [&] {
+        A32::Jit jit{cfg};
+        jit.SetCpsr(0x1d0);
+        env.ticks_left = 8192;
+        const auto reason = jit.Run();
+        REQUIRE(Has(reason, HaltReason::CacheInvalidation));
+        REQUIRE(jit.Regs()[0] > 0);
+        REQUIRE(jit.Regs()[0] < 4096);
+        return jit.Regs()[0];
+    };
+    const auto baseline = run();
+    cfg.compact_code_cache = true;
+    cfg.code_cache_size -= A32::UserConfig::compact_savings;
+    REQUIRE(run() == baseline);
+}
+
+TEST_CASE("arm: compact worker clears or grows between runs under pressure", "[A32][compact]") {
+    static unsigned requests;
+    static bool allow_growth;
+    for (bool grow : {false, true}) {
+        ArmTestEnv env;
+        for (size_t n = 0; n < 4096; ++n) {
+            env.code_mem.push_back(0xe2800001);  // ADD r0, #1
+            env.code_mem.push_back(0xeaffffff);  // B next
+        }
+        auto cfg = GetUserConfig(&env);
+        cfg.compact_code_cache = true;
+        cfg.code_cache_size = A32::UserConfig::compact_reserve + 81920;
+        cfg.code_cache_max_size = 4 << 20;
+        requests = 0;
+        allow_growth = grow;
+        cfg.prepare_code_cache_growth = [](size_t) { ++requests; return allow_growth; };
+        cfg.translation_cache = std::make_shared<Bank>(cfg, 1 << 20);
+        A32::Jit jit{cfg};
+        for (int pass = 0; pass < 2; ++pass) {
+            jit.ClearCache();
+            jit.SetCpsr(0x1d0);
+            jit.Regs()[0] = jit.Regs()[15] = 0;
+            env.ticks_left = 8192;
+            for (int i = 0; i < 100 && env.ticks_left; ++i) {
+                jit.Run();
+                REQUIRE(jit.Regs()[15] == jit.Regs()[0] * 8);
+            }
+            REQUIRE(jit.Regs()[0] == 4096);
+            REQUIRE(env.ticks_left == 0);
+        }
+        REQUIRE(cfg.translation_cache->Inspect().local_hits >= 4096);
+        if (grow)
+            REQUIRE(requests == 1);
+        else
+            REQUIRE(requests > 2);
+    }
+}
+
+TEST_CASE("arm: replay templates privately, invalidate and restore", "[arm][A32][templates]") {
+    ArmTestEnv first;
+    // BL 12, LDR r1,[r0], B ., MOV r0,#128, BX lr
+    first.code_mem = {0xeb000001, 0xe5901000, 0xeafffffe, 0xe3a00080, 0xe12fff1e};
+    auto cfg = GetUserConfig(&first);
+    cfg.code_cache_size = 4 << 20;
+    auto bank = std::make_shared<Bank>(cfg, 65536);
+    cfg.translation_cache = bank;
+    const auto run = [](A32::Jit& jit, ArmTestEnv& env) {
+        jit.SetCpsr(0x1d0);
+        jit.Regs()[15] = 0;
+        env.ticks_left = 5;
+        jit.Run();
+        return jit.Regs()[1];
+    };
+    A32::Jit main{cfg};
+    REQUIRE(run(main, first) == 0x83828180);
+    const auto cold = bank->Inspect();
+    REQUIRE(cold.blocks >= 3);
+
+    ArmTestEnv worker = first;
+    worker.modified_memory[128] = 42;
+    cfg.callbacks = &worker;
+    cfg.processor_id = 1;
+    A32::Jit other{cfg};
+    REQUIRE(run(other, worker) == 0x8382812a);
+    REQUIRE(bank->Inspect().shared_hits == cold.blocks);
+    main.ClearCache();
+    REQUIRE(run(main, first) == 0x83828180);
+    REQUIRE(bank->Inspect().local_hits == cold.blocks);
+
+    worker.code_mem[3] = 0xe3a00084;
+    other.InvalidateCacheRange(12, 4);
+    REQUIRE(run(other, worker) == 0x87868584);
+    REQUIRE(bank->Inspect().rejected == 1);
+    REQUIRE(run(main, first) == 0x83828180);
+
+    std::vector<std::byte> copy(cold.data, cold.data + cold.bytes);
+    auto replay = std::make_shared<Bank>(cfg, 65536);
+    REQUIRE_FALSE(replay->Restore(copy.size(), [](void*, std::byte*, size_t) { return false; }, nullptr));
+    REQUIRE_FALSE(replay->Restore(copy.size() - 1, CopyBank, copy.data()));
+    REQUIRE_FALSE(replay->Restore(65537, CopyBank, copy.data()));
+    REQUIRE(replay->Inspect().blocks == 0);
+    REQUIRE(replay->Restore(copy.size(), CopyBank, copy.data()));
+    cfg.translation_cache = replay;
+    worker.code_mem = first.code_mem;
+    A32::Jit restored{cfg};
+    REQUIRE(run(restored, worker) == 0x8382812a);
+    REQUIRE(replay->Inspect().disk_hits == cold.blocks);
+    cfg.hook_isb = !cfg.hook_isb;
+    Bank mismatch{cfg, 65536};
+    REQUIRE_FALSE(mismatch.Restore(copy.size(), CopyBank, copy.data()));
+    A32::Jit different{cfg};
+    REQUIRE(run(different, worker) == 0x8382812a);
+    REQUIRE(replay->Inspect().disk_hits == cold.blocks);
+}
+
+TEST_CASE("arm: concurrent template replay and private clears", "[arm][A32][templates]") {
+    ArmTestEnv env;
+    env.code_mem = {0xe5901000, 0xeafffffe};
+    auto cfg = GetUserConfig(&env);
+    cfg.code_cache_size = 4 << 20;
+    auto bank = std::make_shared<Bank>(cfg, 65536);
+    cfg.translation_cache = bank;
+    std::array<std::thread, 6> workers;
+    std::array<size_t, 6> passed{};
+    for (size_t i = 0; i < workers.size(); ++i) {
+        workers[i] = std::thread([&, i] {
+            auto guest = env;
+            guest.modified_memory[128] = static_cast<u8>(i);
+            auto conf = cfg;
+            conf.callbacks = &guest;
+            conf.processor_id = i;
+            A32::Jit jit{conf};
+            for (size_t n = 0; n < 100; ++n) {
+                jit.ClearCache();
+                jit.SetCpsr(0x1d0);
+                jit.Regs()[15] = 0;
+                jit.Regs()[0] = 128;
+                guest.ticks_left = 2;
+                jit.Run();
+                if (jit.Regs()[1] == 0x83828100 + i)
+                    ++passed[i];
+            }
+        });
+    }
+    for (auto& worker : workers)
+        worker.join();
+    for (auto count : passed)
+        REQUIRE(count == 100);
+    REQUIRE(bank->Inspect().shared_hits >= 495);
+}
+
+TEST_CASE("thumb: replay checks both words of a straddling instruction", "[A32][templates]") {
+    ArmTestEnv env;
+    // At PC 2: movw r0,#1, b .
+    env.code_mem = {0xf240bf00, 0xe7fe0001};
+    auto cfg = GetUserConfig(&env);
+    auto bank = std::make_shared<Bank>(cfg, 65536);
+    cfg.translation_cache = bank;
+    for (const auto value : {1u, 1u, 2u}) {
+        env.code_mem[1] = 0xe7fe0000 | value;
+        A32::Jit jit{cfg};
+        jit.SetCpsr(0x1f0);
+        jit.Regs()[15] = 2;
+        env.ticks_left = 2;
+        jit.Run();
+        REQUIRE(jit.Regs()[0] == value);
+    }
+    REQUIRE(bank->Inspect().local_hits > 0);
+    REQUIRE(bank->Inspect().rejected == 1);
+}
+
+TEST_CASE("arm: replay checks execute permission and tolerates a full bank", "[A32][templates]") {
+    struct Env final : ArmTestEnv {
+        bool executable = true;
+        std::optional<A32::Exception> fault;
+        std::optional<u32> MemoryReadCode(u32 addr) override {
+            return executable ? ArmTestEnv::MemoryReadCode(addr) : std::nullopt;
+        }
+        void ExceptionRaised(u32, A32::Exception exception) override {
+            fault = exception;
+            ticks_left = 0;
+        }
+    } env;
+    env.code_mem = {0xe3a00018, 0xeafffffe};
+    auto cfg = GetUserConfig(&env);
+    cfg.code_cache_size = 4 << 20;
+    for (const size_t capacity : {80, 65536}) {
+        auto bank = std::make_shared<Bank>(cfg, capacity);
+        cfg.translation_cache = bank;
+        for (const bool executable : {true, false}) {
+            env.fault.reset();
+            env.executable = executable;
+            env.ticks_left = 2;
+            A32::Jit jit{cfg};
+            jit.SetCpsr(0x1d0);
+            jit.Run();
+            if (executable) {
+                REQUIRE_FALSE(env.fault);
+                REQUIRE(jit.Regs()[0] == 24);
+            } else {
+                REQUIRE(env.fault == A32::Exception::NoExecuteFault);
+                REQUIRE(jit.Regs()[0] == 0);
+            }
+        }
+        const auto snapshot = bank->Inspect();
+        REQUIRE(snapshot.bytes <= capacity);
+        REQUIRE(snapshot.rejected == (capacity == 80 ? 0u : 1u));
+        REQUIRE(snapshot.blocks == (capacity == 80 ? 0u : 1u));
+    }
+}
+#endif

@@ -110,6 +110,8 @@ struct BlockRelocation {
 
 struct EmittedBlockInfo {
     CodePtr entry_point;
+    // False for literals tied to a JIT, callback object or process image.
+    bool relocatable = true;
     // Entry for a block that leaves the guest NZCV in the host flags: past the flag load of
     // this block's condition check (HostFlagForwarding), or the entry point.
     std::ptrdiff_t flags_entry_offset = 0;

@@ -25,6 +25,7 @@ namespace A32 {
 using VAddr = std::uint32_t;
 
 class Coprocessor;
+class TranslationCache;
 
 enum class Exception {
     /// An UndefinedFault occured due to executing instruction with an unallocated encoding
@@ -64,6 +65,13 @@ struct UserCallbacks : public TranslateCallbacks {
     // All reads through this callback are 4-byte aligned.
     // Memory must be interpreted as little endian.
     std::optional<std::uint32_t> MemoryReadCode(VAddr vaddr) override { return MemoryRead32(vaddr); }
+
+    /// Optional AArch64 translation replay. For a same-page run of aligned
+    /// words, return true only after reading all words with MemoryReadCode
+    /// semantics from executable, non-writable memory. Allows installation
+    /// of linked successors before first use. Invalidate on mapping changes
+    /// and writes as for ordinary compiled blocks. False keeps scalar fetch.
+    virtual bool MemoryReadCodeForReplay(VAddr, std::uint32_t*, size_t) { return false; }
 
     // This function is called before the instruction at pc is read.
     // IR code can be emitted by the callee prior to instruction handling.
@@ -248,6 +256,32 @@ struct UserConfig {
     /// (the cache is then cleared, and it is asked again next time). arm64 backend only.
     size_t code_cache_max_size = 0;  // bytes
     bool (*prepare_code_cache_growth)(size_t new_size) = nullptr;
+
+    /// AArch64 workers with side-effect-free translation hooks, no fastmem
+    /// and no verbose tracing can trade unused tail space for bounded emission.
+    /// Preserve the usable capacity by subtracting this amount at allocation.
+    static constexpr size_t compact_reserve = 128 * 1024;
+    static constexpr size_t compact_savings = 2 * 1024 * 1024 - compact_reserve;
+    bool compact_code_cache = false;
+
+    /// Optional AArch64 backend high-water notification, at most once per
+    /// additional MiB of emitted code per address space. Never re-enter the JIT.
+    void (*report_code_cache_usage)(size_t processor_id, size_t used_bytes) = nullptr;
+
+    /// AArch64 only. Requires the default translation hooks, one tick per
+    /// instruction, and IsReadOnlyMemory always false. MemoryReadCode must
+    /// be side-effect free. Invalidation of live code remains the caller's job.
+    std::shared_ptr<TranslationCache> translation_cache{};
+
+    /// Optional startup measurements on AArch64. A zero start token disables
+    /// reporting. Both callbacks run on the compiling thread, must not throw
+    /// or re-enter the JIT, and the observer must outlive the JIT. A replay
+    /// reports all blocks installed together, a fresh compile reports zero.
+    struct TranslationObserver {
+        std::uint64_t (*start)();
+        void (*finish)(std::uint64_t token, size_t processor_id, size_t replayed);
+    };
+    const TranslationObserver* translation_observer = nullptr;
 
     /// Internal use only
     bool very_verbose_debugging_output = false;

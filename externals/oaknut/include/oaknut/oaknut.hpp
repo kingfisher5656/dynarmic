@@ -203,6 +203,12 @@ private:
 
 struct PointerCodeGeneratorPolicy {
 public:
+    // Optional exclusive end for sequential emission. Label writebacks
+    // only change words already appended. Other cursor moves remain the
+    // caller's responsibility.
+    struct BufferFull {};
+    void set_write_end(std::uint32_t* end) { m_end = end; }
+
     std::ptrdiff_t offset() const
     {
         return (m_ptr - m_wmem) * sizeof(std::uint32_t);
@@ -248,6 +254,8 @@ protected:
 
     void append(std::uint32_t instruction)
     {
+        if (m_ptr == m_end) [[unlikely]]
+            throw BufferFull{};
         *m_ptr++ = instruction;
     }
 
@@ -258,6 +266,7 @@ protected:
     }
 
 private:
+    std::uint32_t* m_end = nullptr;
     std::uint32_t* m_ptr;
     std::uint32_t* const m_wmem;
     std::uint32_t* const m_xmem;

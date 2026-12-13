@@ -47,26 +47,28 @@ CodePtr AddressSpace::Get(IR::LocationDescriptor descriptor) {
     return nullptr;
 }
 
+const AddressSpace::ReverseEntry* AddressSpace::ReverseLookup(CodePtr host_pc) const {
+    auto it = std::upper_bound(reverse_block_entries.begin(), reverse_block_entries.end(), host_pc,
+                               [](CodePtr pc, const ReverseEntry& e) { return std::less<CodePtr>{}(pc, e.first); });
+    return it == reverse_block_entries.begin() ? nullptr : &*std::prev(it);
+}
+
 std::optional<IR::LocationDescriptor> AddressSpace::ReverseGetLocation(CodePtr host_pc) {
-    if (auto iter = reverse_block_entries.upper_bound(host_pc); iter != reverse_block_entries.begin()) {
-        // upper_bound locates the first value greater than host_pc, so we need to decrement
-        --iter;
-        return iter->second;
+    if (const auto* entry = ReverseLookup(host_pc)) {
+        return entry->second;
     }
     return std::nullopt;
 }
 
 CodePtr AddressSpace::ReverseGetEntryPoint(CodePtr host_pc) {
-    if (auto iter = reverse_block_entries.upper_bound(host_pc); iter != reverse_block_entries.begin()) {
-        // upper_bound locates the first value greater than host_pc, so we need to decrement
-        --iter;
-        return iter->first;
-    }
-    return nullptr;
+    const auto* entry = ReverseLookup(host_pc);
+    return entry ? entry->first : nullptr;
 }
 
-
 void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors) {
+    if (descriptors.empty()) {
+        return;
+    }
     UnprotectCodeMemory();
 
     for (const auto& descriptor : descriptors) {
@@ -96,7 +98,8 @@ void AddressSpace::ClearCache() {
     clear_cache_requested = false;
     block_entries.clear();
     reverse_block_entries.clear();
-    block_infos.clear();
+    flags_entry_offsets.clear();
+    fastmem_patches.clear();
     block_references.clear();
     ClearFastDispatchTable();
     code.set_offset(prelude_info.end_of_prelude);
@@ -133,52 +136,82 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
     const bool profile = &LC32ProfileActive != nullptr && LC32ProfileActive &&
                          &LC32ProfileAddCompile != nullptr;
     const std::uint64_t start = profile ? mach_absolute_time() : 0;
-    IR::Block ir_block = GenerateIR(descriptor);
-    const EmittedBlockInfo block_info = Emit(std::move(ir_block));
+    const auto entry = Compile(descriptor);
     if (profile) {
         LC32ProfileAddCompile(mach_absolute_time() - start);
         if (&LC32ProfileNoteCodeCache != nullptr) {
             LC32ProfileNoteCodeCache(code_cache_size - GetRemainingSize(), code_cache_size);
         }
     }
-    return block_info.entry_point;
+    return entry;
+}
+
+CodePtr AddressSpace::Compile(IR::LocationDescriptor descriptor) {
+    return Emit(GenerateIR(descriptor)).entry_point;
 }
 
 EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
+    const auto start = block.Location();
+    const auto end = block.EndLocation();
+    BeginEmit();
+    auto info = EmitArm64(code, std::move(block), GetEmitConfig(), fastmem_manager);
+    Publish(start, end, info);
+    return info;
+}
+
+void AddressSpace::BeginEmit() {
     // Emit runs inside the dispatcher, in the middle of a run. Clearing here
     // would leave the run's return stack buffer holding pointers into code
     // that new blocks then overwrite, so the guest would resume in an
     // unrelated block. RequestClearIfNearlyFull (below) has the cache cleared
     // between runs instead; this is only a last resort.
-    if (GetRemainingSize() < 1024 * 1024) {
+    if (compact_reserve) {
+        // Never rewind a live worker cache. Bound each new block even on
+        // an empty cache so it fits after a clear and makes forward progress.
+        // Cached templates are independently bounded to less than 64 KiB.
+        ASSERT(GetRemainingSize() >= compact_reserve);
+        code.set_write_end(code.wptr<u32*>() + compact_block_limit / sizeof(u32));
+    } else if (GetRemainingSize() < 1024 * 1024) {
         std::fprintf(stderr, "dynarmic: code cache full during a run; clearing now\n");
         ClearCache();
     }
 
     UnprotectCodeMemory();
+}
 
-    EmittedBlockInfo block_info = EmitArm64(code, std::move(block), GetEmitConfig(), fastmem_manager);
+void AddressSpace::RegisterEntry(IR::LocationDescriptor start, CodePtr entry, std::ptrdiff_t flags_offset) {
+    if (flags_offset != 0) {
+        flags_entry_offsets.emplace(entry, flags_offset);
+    }
 
-    ASSERT(block_entries.insert({block.Location(), block_info.entry_point}).second);
-    ASSERT(reverse_block_entries.insert({block_info.entry_point, block.Location()}).second);
-    ASSERT(block_infos.insert({block_info.entry_point, block_info}).second);
+    ASSERT(block_entries.insert({start, entry}).second);
+    ASSERT(reverse_block_entries.empty() || reverse_block_entries.back().first < entry);
+    reverse_block_entries.emplace_back(entry, start);
+}
 
-    Link(block_info);
-    RelinkForDescriptor(block.Location(), block_info.entry_point);
-
-    mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
+void AddressSpace::Publish(IR::LocationDescriptor start, IR::LocationDescriptor end, const EmittedBlockInfo& block_info) {
+    const auto entry = block_info.entry_point;
+    for (const auto& [offset, patch] : block_info.fastmem_patch_info) {
+        fastmem_patches.emplace(entry + offset, patch);
+    }
+    RegisterEntry(start, entry, block_info.flags_entry_offset);
+    LinkPrelude(entry, block_info.relocations);
+    for (const auto& [target, list] : block_info.block_relocations) {
+        LinkTargetBlock(entry, target, list);
+    }
+    // Keep the single-block path's cache maintenance local to each patch.
+    // Extending the flush backwards slowed cold compilation on ARM64.
+    RelinkForDescriptor(start, entry);
+    mem.invalidate(reinterpret_cast<u32*>(entry), block_info.size);
     ProtectCodeMemory();
 
-    RegisterNewBasicBlock(block, block_info);
-
+    RegisterNewBasicBlock(start, end);
     RequestClearIfNearlyFull();
-
-    return block_info;
 }
 
 void AddressSpace::RequestClearIfNearlyFull() {
-    const size_t reserve = halt_reason ? size_t{2} * 1024 * 1024
-                                       : std::min<size_t>(code_cache_size / 4, 16 * 1024 * 1024);
+    const size_t run_reserve = compact_reserve ? compact_reserve : size_t{2} * 1024 * 1024;
+    const size_t reserve = halt_reason ? run_reserve : std::min<size_t>(code_cache_size / 4, 16 * 1024 * 1024);
     if (clear_cache_requested || GetRemainingSize() >= reserve) {
         return;
     }
@@ -190,13 +223,13 @@ void AddressSpace::RequestClearIfNearlyFull() {
     }
 }
 
-void AddressSpace::Link(EmittedBlockInfo& block_info) {
+void AddressSpace::LinkPrelude(CodePtr entry, std::span<const Relocation> relocations) {
     using namespace oaknut;
     using namespace oaknut::util;
 
-    for (auto [ptr_offset, target] : block_info.relocations) {
+    for (auto [ptr_offset, target] : relocations) {
         CodeGenerator c{mem.wptr(), mem.xptr()};
-        c.set_xptr(reinterpret_cast<u32*>(block_info.entry_point + ptr_offset));
+        c.set_xptr(reinterpret_cast<u32*>(entry + ptr_offset));
 
         switch (target) {
         case LinkTarget::ReturnToDispatcher:
@@ -347,14 +380,18 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
             ASSERT_FALSE("Invalid relocation target");
         }
     }
-
-    for (auto [target_descriptor, list] : block_info.block_relocations) {
-        block_references[target_descriptor].insert(block_info.entry_point);
-        LinkBlockLinks(block_info.entry_point, Get(target_descriptor), list);
-    }
 }
 
-void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list) {
+void AddressSpace::LinkTargetBlock(CodePtr entry, IR::LocationDescriptor target, std::span<const BlockRelocation> links) {
+    auto& incoming = block_references[target];
+    const auto base = entry - reinterpret_cast<CodePtr>(mem.xptr());
+    for (const auto& [offset, type] : links) {
+        incoming.push_back({base + offset, type});
+    }
+    LinkBlockLinks(entry, Get(target), links);
+}
+
+void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, std::span<const BlockRelocation> block_relocations_list) {
     using namespace oaknut;
     using namespace oaknut::util;
 
@@ -379,9 +416,8 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
             break;
         case BlockRelocationType::BranchFlagsValid:
             if (target_ptr) {
-                const auto target_info = block_infos.find(target_ptr);
-                ASSERT(target_info != block_infos.end());
-                c.B((void*)(target_ptr + target_info->second.flags_entry_offset));
+                const auto offset = flags_entry_offsets.find(target_ptr);
+                c.B((void*)(target_ptr + (offset == flags_entry_offsets.end() ? 0 : offset->second)));
             } else {
                 c.NOP();
             }
@@ -392,19 +428,23 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
     }
 }
 
-void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr) {
-    for (auto code_ptr : block_references[target_descriptor]) {
-        if (auto block_iter = block_infos.find(code_ptr); block_iter != block_infos.end()) {
-            const EmittedBlockInfo& block_info = block_iter->second;
-
-            if (auto relocation_iter = block_info.block_relocations.find(target_descriptor); relocation_iter != block_info.block_relocations.end()) {
-                LinkBlockLinks(block_info.entry_point, target_ptr, relocation_iter->second);
-                for (auto [ptr_offset, type] : relocation_iter->second) {
-                    const size_t patch_size = type == BlockRelocationType::MoveToScratch1 ? 8 : 4;
-                    mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point + ptr_offset), patch_size);
-                }
-            }
+void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr, CodePtr* flush_begin) {
+    const auto references = block_references.find(target_descriptor);
+    if (references == block_references.end()) {
+        return;
+    }
+    const auto base = reinterpret_cast<CodePtr>(mem.xptr());
+    LinkBlockLinks(base, target_ptr, references->second);
+    for (auto [offset, type] : references->second) {
+        // A branch in the preceding block is often just a few instructions
+        // away. Include nearby sites in the new code's cache maintenance.
+        // Invalidations and distant incoming branches still flush immediately.
+        if (flush_begin && *flush_begin - (base + offset) <= 256) {
+            *flush_begin = std::min(*flush_begin, base + offset);
+            continue;
         }
+        const size_t patch_size = type == BlockRelocationType::MoveToScratch1 ? 8 : 4;
+        mem.invalidate(reinterpret_cast<u32*>(base + offset), patch_size);
     }
 }
 
@@ -412,18 +452,8 @@ FakeCall AddressSpace::FastmemCallback(u64 host_pc) {
     {
         const auto host_ptr = mcl::bit_cast<CodePtr>(host_pc);
 
-        const auto entry_point = ReverseGetEntryPoint(host_ptr);
-        if (!entry_point) {
-            goto fail;
-        }
-
-        const auto block_info = block_infos.find(entry_point);
-        if (block_info == block_infos.end()) {
-            goto fail;
-        }
-
-        const auto patch_entry = block_info->second.fastmem_patch_info.find(host_ptr - entry_point);
-        if (patch_entry == block_info->second.fastmem_patch_info.end()) {
+        const auto patch_entry = fastmem_patches.find(host_ptr);
+        if (patch_entry == fastmem_patches.end()) {
             goto fail;
         }
 

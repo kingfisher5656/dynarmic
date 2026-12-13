@@ -5,8 +5,9 @@
 
 #pragma once
 
-#include <map>
 #include <optional>
+#include <span>
+#include <utility>
 #include <vector>
 
 #include <mcl/stdint.hpp>
@@ -42,7 +43,7 @@ public:
 
     void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors);
 
-    void ClearCache();
+    virtual void ClearCache();
 
     /// True once the code cache is nearly full. The owner must call ClearCache
     /// between runs: clearing during a run would leave return stack buffer
@@ -56,7 +57,7 @@ public:
 
 protected:
     virtual EmitConfig GetEmitConfig() = 0;
-    virtual void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) = 0;
+    virtual void RegisterNewBasicBlock(IR::LocationDescriptor start, IR::LocationDescriptor end) = 0;
 
     void ProtectCodeMemory() {
 #if defined(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT) || defined(__APPLE__) || defined(__OpenBSD__)
@@ -72,12 +73,20 @@ protected:
 
     size_t GetRemainingSize();
     void RequestClearIfNearlyFull();
+    // Zero preserves the traditional unbounded emitter and 2 MiB reserve.
+    static constexpr size_t compact_block_limit = 64 * 1024;
+    size_t compact_reserve = 0;
     bool clear_cache_requested = false;
     volatile u32* halt_reason = nullptr;
+    virtual CodePtr Compile(IR::LocationDescriptor descriptor);
     EmittedBlockInfo Emit(IR::Block ir_block);
-    void Link(EmittedBlockInfo& block);
-    void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list);
-    void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
+    void BeginEmit();
+    void Publish(IR::LocationDescriptor start, IR::LocationDescriptor end, const EmittedBlockInfo& block_info);
+    void RegisterEntry(IR::LocationDescriptor start, CodePtr entry, std::ptrdiff_t flags_offset);
+    void LinkPrelude(CodePtr entry, std::span<const Relocation> relocations);
+    void LinkTargetBlock(CodePtr entry, IR::LocationDescriptor target, std::span<const BlockRelocation> links);
+    void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, std::span<const BlockRelocation> block_relocations_list);
+    void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr, CodePtr* flush_begin = nullptr);
 
     FakeCall FastmemCallback(u64 host_pc);
 
@@ -88,9 +97,16 @@ protected:
     // A IR::LocationDescriptor will have one current CodePtr.
     // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
     tsl::robin_map<IR::LocationDescriptor, CodePtr> block_entries;
-    std::map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
-    tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
-    tsl::robin_map<IR::LocationDescriptor, tsl::robin_set<CodePtr>> block_references;
+    // Emission only appends. Invalidations leave old host PCs addressable
+    // until the entire code buffer is reset.
+    using ReverseEntry = std::pair<CodePtr, IR::LocationDescriptor>;
+    std::vector<ReverseEntry> reverse_block_entries;
+    const ReverseEntry* ReverseLookup(CodePtr host_pc) const;
+    // Relinking only needs the incoming patch sites, relative to the
+    // address space. All sites survive until the code buffer is reset.
+    tsl::robin_map<IR::LocationDescriptor, std::vector<BlockRelocation>> block_references;
+    tsl::robin_map<CodePtr, std::ptrdiff_t> flags_entry_offsets;
+    tsl::robin_map<CodePtr, FastmemPatchInfo> fastmem_patches;
 
     // Direct-mapped cache of block_entries, read by the dispatcher's inline
     // fast path (indirect branches that miss the return stack buffer).

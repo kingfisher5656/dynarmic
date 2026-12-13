@@ -177,6 +177,7 @@ if ("A32" IN_LIST DYNARMIC_FRONTENDS)
         interface/A32/a32.h
         interface/A32/arch_version.h
         interface/A32/config.h
+        interface/A32/translation_cache.h
         interface/A32/coprocessor.h
         interface/A32/coprocessor_util.h
         interface/A32/disassembler.h
@@ -387,6 +388,7 @@ if ("arm64" IN_LIST ARCHITECTURE)
     if ("A32" IN_LIST DYNARMIC_FRONTENDS)
         target_architecture_specific_sources(dynarmic "arm64"
             backend/arm64/a32_address_space.cpp
+            backend/arm64/a32_translation_cache.cpp
             backend/arm64/a32_address_space.h
             backend/arm64/a32_core.h
             backend/arm64/a32_interface.cpp

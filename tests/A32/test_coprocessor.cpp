@@ -10,6 +10,7 @@
 #include "./testenv.h"
 #include "dynarmic/frontend/A32/a32_location_descriptor.h"
 #include "dynarmic/interface/A32/a32.h"
+#include "dynarmic/interface/A32/translation_cache.h"
 #include "dynarmic/interface/A32/coprocessor.h"
 
 using namespace Dynarmic;
@@ -226,3 +227,25 @@ TEST_CASE("arm: Test coprocessor (DMB)", "[arm][A32]") {
 
     REQUIRE(cp15_state.cp15_data_memory_barrier == 1);
 }
+
+#if defined(__aarch64__)
+
+TEST_CASE("arm: template bank excludes CP15 instance addresses", "[A32][templates]") {
+    ArmTestEnv env;
+    env.code_mem = {0xee1d1f50, 0xeafffffe};
+    CP15State a, b;
+    a.cp15_thread_uprw = 1;
+    b.cp15_thread_uprw = 2;
+    auto cache = std::make_shared<A32::TranslationCache>(GetUserConfig(&env, a), 65536);
+    for (auto* state : {&a, &b}) {
+        auto cfg = GetUserConfig(&env, *state);
+        cfg.translation_cache = cache;
+        A32::Jit jit{cfg};
+        jit.SetCpsr(0x1d0);
+        env.ticks_left = 2;
+        jit.Run();
+        REQUIRE(jit.Regs()[1] == state->cp15_thread_uprw);
+    }
+    REQUIRE(cache->Inspect().blocks == 0);
+}
+#endif

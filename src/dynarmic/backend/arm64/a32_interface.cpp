@@ -141,6 +141,7 @@ private:
         }
         A32::UserConfig new_conf = conf;
         new_conf.code_cache_size = new_size;
+        new_conf.compact_code_cache = false;  // full-size spare
         try {
             auto result = std::make_unique<A32AddressSpace>(new_conf);
             result->SetHaltReason(&halt_reason);
@@ -158,9 +159,10 @@ private:
 
             std::unique_lock lock{invalidation_mutex};
             if (grown) {
-                std::fprintf(stderr, "dynarmic: code cache grown from %zu to %zu MiB\n", conf.code_cache_size >> 20, conf.code_cache_max_size >> 20);
+                std::fprintf(stderr, "dynarmic: code cache grown from %g to %zu MiB\n", double(conf.code_cache_size) / (1 << 20), conf.code_cache_max_size >> 20);
                 current_address_space = std::move(grown);
                 conf.code_cache_size = conf.code_cache_max_size;
+                conf.compact_code_cache = false;
                 invalidate_entire_cache = false;
                 invalid_cache_ranges.clear();
                 ClearHalt(HaltReason::CacheInvalidation);
@@ -171,8 +173,8 @@ private:
             if (n <= 64 || (n & (n - 1)) == 0) {
                 static const auto start = std::chrono::steady_clock::now();
                 const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-                std::fprintf(stderr, "dynarmic: code cache (%zu MiB) nearly full, cleared between runs (#%u, %.1f s after the first)\n",
-                             conf.code_cache_size >> 20, n, t);
+                std::fprintf(stderr, "dynarmic: code cache (%g MiB) nearly full, cleared between runs (#%u, %.1f s after the first)\n",
+                             double(conf.code_cache_size) / (1 << 20), n, t);
             }
             current_address_space->ClearCache();
             invalidate_entire_cache = false;

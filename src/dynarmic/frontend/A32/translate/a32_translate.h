@@ -38,6 +38,9 @@ struct TranslationOptions {
     /// VPUSH/VPOP, VLD1/VST1) share one page-table lookup. The backend must support the
     /// A32PageRangeLookup* and A32*MemoryHosted* opcodes.
     bool memory_range_fusion = false;
+
+    /// End the block after one instruction without changing its descriptor.
+    bool single_instruction = false;
 };
 
 /**

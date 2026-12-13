@@ -272,11 +272,21 @@ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
         : AddressSpace(conf.code_cache_size, conf.fastmem_pointer.has_value())
         , conf(conf) {
     ASSERT(!(conf.write_page_table && conf.fastmem_pointer));
+    AttachTranslations();
     AllocateFastDispatchTable();
     EmitPrelude();
+    if (conf.compact_code_cache && !conf.fastmem_pointer && !conf.very_verbose_debugging_output) {
+        compact_reserve = A32::UserConfig::compact_reserve;
+        static_assert(A32::UserConfig::compact_reserve >= compact_block_limit);
+        ASSERT(GetRemainingSize() >= compact_reserve + compact_block_limit);
+    }
 }
 
 IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+    return TranslateBlock(descriptor, conf.callbacks);
+}
+
+IR::Block A32AddressSpace::TranslateBlock(IR::LocationDescriptor descriptor, A32::TranslateCallbacks* callbacks, bool retry) const {
     A32::TranslationOptions options{conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions};
     // With page tables, a widened 64-bit access that crosses into the next page has to reach
     // the fallback (as LDRD/STRD already do); otherwise both words would use the first page.
@@ -286,7 +296,8 @@ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
     // callbacks just at page boundaries (which the run's range check covers).
     const bool strict_alignment_checks = !conf.only_detect_misalignment_via_page_table_on_page_boundary && (conf.detect_misaligned_access_via_page_table & (32 | 64)) != 0;
     options.memory_range_fusion = conf.HasOptimization(OptimizationFlag::MemoryRangeFusion) && conf.page_table && !conf.fastmem_pointer && !conf.check_halt_on_memory_access && !strict_alignment_checks;
-    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, options);
+    options.single_instruction = retry;
+    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, callbacks, options);
 
     Optimization::PolyfillPass(ir_block, {});
     if (conf.fastmem_pointer || conf.very_verbose_debugging_output) {
@@ -310,6 +321,39 @@ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
 #endif
 
     return ir_block;
+}
+
+CodePtr A32AddressSpace::Compile(IR::LocationDescriptor descriptor) {
+    const auto* observer = conf.translation_observer;
+    const auto token = observer ? observer->start() : 0;
+    size_t replayed = 0;
+    const auto entry = CompileChecked(descriptor, replayed);
+    if (token)
+        observer->finish(token, conf.processor_id, replayed);
+    return entry;
+}
+
+CodePtr A32AddressSpace::CompileChecked(IR::LocationDescriptor descriptor, size_t& replayed) {
+    if (!compact_reserve)
+        return CompileBlock(descriptor, replayed);
+
+    const auto start = code.offset();
+    try {
+        return CompileBlock(descriptor, replayed);
+    } catch (const oaknut::CodeGenerator::BufferFull&) {
+        // An unusually large block reached the write bound before publishing
+        // any links, metadata or template. Keep the current run's return
+        // stack intact. A single guest instruction fits the reserved tail.
+        code.set_offset(start);
+        ProtectCodeMemory();
+        return Emit(TranslateBlock(descriptor, conf.callbacks, true)).entry_point;
+    }
+}
+
+void A32AddressSpace::ClearCache() {
+    last_record_end = 0;
+    block_ranges.ClearCache();
+    AddressSpace::ClearCache();
 }
 
 void A32AddressSpace::InvalidateCacheRanges(const boost::icl::interval_set<u32>& ranges) {
@@ -628,11 +672,18 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
     };
 }
 
-void A32AddressSpace::RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo&) {
-    const A32::LocationDescriptor descriptor{block.Location()};
-    const A32::LocationDescriptor end_location{block.EndLocation()};
-    const auto range = boost::icl::discrete_interval<u32>::closed(descriptor.PC(), end_location.PC() - 1);
-    block_ranges.AddRange(range, descriptor);
+void A32AddressSpace::RegisterNewBasicBlock(IR::LocationDescriptor start, IR::LocationDescriptor end) {
+    const A32::LocationDescriptor descriptor{start};
+    const A32::LocationDescriptor end_location{end};
+    block_ranges.AddRange(descriptor.PC(), end_location.PC() - 1, descriptor);
+    if (conf.report_code_cache_usage) {
+        const size_t used = code_cache_size - GetRemainingSize();
+        if (used > reported_bytes) {
+            constexpr size_t mib = 1024 * 1024;
+            reported_bytes = (used + mib - 1) & ~(mib - 1);
+            conf.report_code_cache_usage(conf.processor_id, used);
+        }
+    }
 }
 
 }  // namespace Dynarmic::Backend::Arm64

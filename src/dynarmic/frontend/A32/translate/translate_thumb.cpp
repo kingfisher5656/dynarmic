@@ -101,7 +101,7 @@ bool MaybeVFPOrASIMDInstruction(u32 thumb_instruction) {
 }  // namespace
 
 IR::Block TranslateThumb(LocationDescriptor descriptor, TranslateCallbacks* tcb, const TranslationOptions& options) {
-    const bool single_step = descriptor.SingleStepping();
+    const bool single_step = descriptor.SingleStepping() || options.single_instruction;
 
     IR::Block block{descriptor};
     TranslatorVisitor visitor{block, descriptor, options};
