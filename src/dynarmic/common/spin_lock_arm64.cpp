@@ -3,9 +3,6 @@
  * SPDX-License-Identifier: 0BSD
  */
 
-#include <mutex>
-
-#include <oaknut/configurable_code_block.hpp>
 #include <oaknut/oaknut.hpp>
 
 #include "dynarmic/backend/arm64/abi.h"
@@ -35,52 +32,29 @@ void EmitSpinLockUnlock(oaknut::CodeGenerator& code, oaknut::XReg ptr) {
     code.STLR(WZR, ptr);
 }
 
-namespace {
-
-struct SpinLockImpl {
-    SpinLockImpl();
-
-    void Initialize();
-
-    oaknut::ConfigurableCodeBlock mem;
-    oaknut::CodeGenerator code;
-
-    void (*lock)(volatile int*);
-    void (*unlock)(volatile int*);
-};
-
-std::once_flag flag;
-SpinLockImpl impl;
-
-SpinLockImpl::SpinLockImpl()
-        : mem{4096}
-        , code{mem.wptr(), mem.xptr()} {}
-
-void SpinLockImpl::Initialize() {
-    mem.unprotect();
-
-    lock = code.xptr<void (*)(volatile int*)>();
-    EmitSpinLockLock(code, X0);
-    code.RET();
-
-    unlock = code.xptr<void (*)(volatile int*)>();
-    EmitSpinLockUnlock(code, X0);
-    code.RET();
-
-    mem.protect();
-    mem.invalidate_all();
-}
-
-}  // namespace
-
 void SpinLock::Lock() {
-    std::call_once(flag, &SpinLockImpl::Initialize, impl);
-    impl.lock(&storage);
+    int tmp = 0;
+    const int one = 1;
+    asm volatile(
+        "sevl\n"
+        "1:\n"
+        "wfe\n"
+        "2:\n"
+        "ldaxr %w[tmp], [%[ptr]]\n"
+        "cbnz %w[tmp], 1b\n"
+        "stxr %w[tmp], %w[one], [%[ptr]]\n"
+        "cbnz %w[tmp], 2b\n"
+        : [tmp] "=&r"(tmp), "+m"(storage)
+        : [ptr] "r"(&storage), [one] "r"(one)
+        : "memory");
 }
 
 void SpinLock::Unlock() {
-    std::call_once(flag, &SpinLockImpl::Initialize, impl);
-    impl.unlock(&storage);
+    asm volatile(
+        "stlr wzr, [%[ptr]]\n"
+        : "+m"(storage)
+        : [ptr] "r"(&storage)
+        : "memory");
 }
 
 }  // namespace Dynarmic
